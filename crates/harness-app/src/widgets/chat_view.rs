@@ -1,0 +1,1011 @@
+use crate::state::{CollapsedPaste, UiState};
+use crate::theme::{Palette, card_frame, pill_badge};
+use egui::{Align, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Stroke};
+use egui_commonmark::CommonMarkViewer;
+use egui_phosphor::regular;
+use harness_core::prompt::estimate_tokens;
+use harness_protocol::{ApprovalDecision, EventPayload, ToolResultRecord, UiCommand};
+use std::collections::HashMap;
+
+const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/open", "Ouvrir un répertoire de projet (/open <chemin>)"),
+    (
+        "/compact",
+        "Compacter la fenêtre avec préservation du KV-cache",
+    ),
+    (
+        "/microcompact",
+        "Masquer les anciens résultats d'outils dans le prompt",
+    ),
+    (
+        "/rewind",
+        "Revenir au dernier checkpoint (fichiers + conversation)",
+    ),
+    (
+        "/branch",
+        "Forker la session courante sur une nouvelle branche",
+    ),
+    ("/goal", "Démarrer une boucle autonome /goal <objectif>"),
+    ("/clear", "Ouvrir une nouvelle session vierge"),
+    (
+        "/context",
+        "Afficher la répartition des tokens dans l'inspecteur",
+    ),
+    ("/memory", "Ouvrir l'éditeur MEMORY.md du projet"),
+    ("/llama", "Configurer llama-server / profil VRAM"),
+];
+
+pub fn show_chat_view(ui: &mut egui::Ui, state: &mut UiState) {
+    let central_frame = Frame::new()
+        .fill(Palette::CANVAS)
+        .inner_margin(Margin::symmetric(14, 10));
+
+    egui::CentralPanel::default()
+        .frame(central_frame)
+        .show(ui, |ui| {
+            // Dock Composer at the bottom first so the timeline fills remaining height cleanly.
+            egui::Panel::bottom("composer_panel")
+                .frame(Frame::new().fill(Palette::CANVAS).inner_margin(Margin {
+                    left: 0,
+                    right: 0,
+                    top: 8,
+                    bottom: 2,
+                }))
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    show_composer(ui, state);
+                });
+
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(Palette::CANVAS))
+                .show(ui, |ui| {
+                    show_timeline(ui, state);
+                });
+        });
+}
+
+fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
+    // Map tool_call_id -> ToolResultRecord for unified rich Tool Cards.
+    let mut tool_results: HashMap<String, ToolResultRecord> = HashMap::new();
+    for ev in &state.events {
+        if let EventPayload::ToolResult(tr) = &ev.payload {
+            tool_results.insert(tr.tool_call_id.clone(), tr.clone());
+        }
+    }
+
+    let events_snapshot = state.events.clone();
+    let approvals_snapshot = state.pending_approvals.clone();
+    let mut copy_text: Option<String> = None;
+    let mut starter_prompt: Option<String> = None;
+
+    let scroll_output = ScrollArea::vertical()
+        .id_salt("chat_timeline_scroll")
+        .auto_shrink([false, false])
+        .stick_to_bottom(state.stick_to_bottom)
+        .show(ui, |ui| {
+            if state.scroll_to_bottom_requested {
+                ui.scroll_to_cursor(Some(Align::BOTTOM));
+                state.scroll_to_bottom_requested = false;
+            }
+
+            if events_snapshot.is_empty() && !state.busy {
+                let (chosen, open_dir) = show_welcome_hero(ui, state);
+                starter_prompt = chosen;
+                if open_dir {
+                    state.pick_workspace_folder_async();
+                }
+                return;
+            }
+
+            ui.add_space(4.0);
+
+            for ev in &events_snapshot {
+                match &ev.payload {
+                    EventPayload::UserMessage { text, hidden } => {
+                        if *hidden {
+                            continue;
+                        }
+                        show_user_card(ui, text);
+                        ui.add_space(10.0);
+                    }
+                    EventPayload::AssistantMessage {
+                        reasoning,
+                        content,
+                        tool_calls,
+                        usage,
+                        ..
+                    } => {
+                        if !reasoning.trim().is_empty() {
+                            let expanded = state.expanded_thinking.contains(&ev.seq);
+                            let toks = estimate_tokens(reasoning);
+                            if show_thinking_card(
+                                ui,
+                                format!("Réflexion ({toks} tok)"),
+                                reasoning,
+                                expanded,
+                                false,
+                            ) {
+                                if expanded {
+                                    state.expanded_thinking.remove(&ev.seq);
+                                } else {
+                                    state.expanded_thinking.insert(ev.seq);
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+
+                        if !content.trim().is_empty() {
+                            if let Some(copied) = show_assistant_markdown_card(
+                                ui,
+                                &mut state.markdown_cache,
+                                content,
+                                Some(usage),
+                            ) {
+                                copy_text = Some(copied);
+                            }
+                            ui.add_space(6.0);
+                        }
+
+                        for tc in tool_calls {
+                            let res = tool_results.get(&tc.id);
+                            let expanded = state.expanded_tools.contains(&tc.id);
+                            if show_tool_card(ui, tc, res, expanded) {
+                                if expanded {
+                                    state.expanded_tools.remove(&tc.id);
+                                } else {
+                                    state.expanded_tools.insert(tc.id.clone());
+                                }
+                            }
+                            ui.add_space(4.0);
+                        }
+                        ui.add_space(6.0);
+                    }
+                    EventPayload::ToolResult(_) => {
+                        // Rendered inside the owning AssistantMessage tool card.
+                    }
+                    EventPayload::CompactionSummary {
+                        summary,
+                        read_files,
+                        modified_files,
+                    } => {
+                        let expanded = state.expanded_compactions.contains(&ev.seq);
+                        Frame::new()
+                            .fill(Palette::ACCENT_SOFT)
+                            .stroke(Stroke::new(1.0, Palette::ACCENT.gamma_multiply(0.5)))
+                            .corner_radius(6)
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let caret = if expanded {
+                                    regular::CARET_DOWN
+                                } else {
+                                    regular::CARET_RIGHT
+                                };
+                                let preview: String = summary.chars().take(110).collect();
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!(
+                                                "{caret} {} Fenêtre compactée (KV-cache préservé) — {preview}…",
+                                                regular::DATABASE
+                                            ))
+                                            .size(11.5)
+                                            .color(Palette::ACCENT),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    if expanded {
+                                        state.expanded_compactions.remove(&ev.seq);
+                                    } else {
+                                        state.expanded_compactions.insert(ev.seq);
+                                    }
+                                }
+                                if expanded {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(summary)
+                                            .size(12.0)
+                                            .color(Palette::TEXT_PRIMARY),
+                                    );
+                                    if !read_files.is_empty() || !modified_files.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Lus: {} | Modifiés: {}",
+                                                read_files.join(", "),
+                                                modified_files.join(", ")
+                                            ))
+                                            .size(11.0)
+                                            .color(Palette::TEXT_MUTED),
+                                        );
+                                    }
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
+                    EventPayload::GuardTriggered { guard, detail } => {
+                        Frame::new()
+                            .fill(Palette::WARNING_BG)
+                            .stroke(Stroke::new(1.0, Palette::WARNING.gamma_multiply(0.5)))
+                            .corner_radius(6)
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} Garde [{guard}]: {detail}",
+                                        regular::WARNING
+                                    ))
+                                    .size(11.5)
+                                    .color(Palette::WARNING),
+                                );
+                            });
+                        ui.add_space(4.0);
+                    }
+                    EventPayload::GoalStatus {
+                        active,
+                        objective,
+                        round,
+                        max_rounds,
+                        note,
+                    } => {
+                        let col = if *active {
+                            Palette::ACCENT
+                        } else {
+                            Palette::SUCCESS
+                        };
+                        Frame::new()
+                            .fill(Palette::CARD)
+                            .stroke(Stroke::new(1.0, col.gamma_multiply(0.5)))
+                            .corner_radius(6)
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} /goal [{round}/{max_rounds}] — {objective} ({note})",
+                                        regular::SPARKLE
+                                    ))
+                                    .size(11.5)
+                                    .color(col),
+                                );
+                            });
+                        ui.add_space(4.0);
+                    }
+                    EventPayload::SystemNote { text, is_error } => {
+                        let col = if *is_error {
+                            Palette::DANGER
+                        } else {
+                            Palette::TEXT_MUTED
+                        };
+                        ui.label(RichText::new(text).size(12.0).color(col));
+                        ui.add_space(4.0);
+                    }
+                    _ => {}
+                }
+            }
+
+            // Live streaming block
+            if state.busy {
+                if !state.live_reasoning.is_empty() {
+                    let elapsed = state
+                        .live_started_at
+                        .map_or(0.0, |t| t.elapsed().as_secs_f32());
+                    let toks = estimate_tokens(&state.live_reasoning);
+                    if show_thinking_card(
+                        ui,
+                        format!("Réflexion en cours ({elapsed:.1}s · ~{toks} tok)"),
+                        &state.live_reasoning,
+                        state.live_thinking_expanded,
+                        true,
+                    ) {
+                        state.live_thinking_expanded = !state.live_thinking_expanded;
+                    }
+                    ui.add_space(6.0);
+                }
+
+                if !state.live_content.is_empty() {
+                    let _ = show_assistant_markdown_card(
+                        ui,
+                        &mut state.markdown_cache,
+                        &state.live_content,
+                        None,
+                    );
+                    ui.add_space(6.0);
+                }
+
+                for tb in state.live_tools.values() {
+                    Frame::new()
+                        .fill(Palette::CARD)
+                        .stroke(Stroke::new(1.0, Palette::ACCENT.gamma_multiply(0.4)))
+                        .corner_radius(8)
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(format!("{} {}", regular::WRENCH, tb.name))
+                                        .strong()
+                                        .color(Palette::ACCENT),
+                                );
+                                let preview: String = tb.args.chars().take(80).collect();
+                                ui.label(
+                                    RichText::new(preview)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+
+                if state.live_reasoning.is_empty()
+                    && state.live_content.is_empty()
+                    && state.live_tools.is_empty()
+                    && state.pending_approvals.is_empty()
+                {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        if let Some((progress, tokens, tps)) = state.prefill_progress {
+                            ui.add(
+                                egui::ProgressBar::new(progress.clamp(0.0, 1.0))
+                                    .desired_width(340.0)
+                                    .text(format!(
+                                        "Préfill KV-cache : {:.0}% ({tokens} tok · {tps:.1} t/s)",
+                                        progress * 100.0
+                                    )),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Préfill / génération locale en cours...")
+                                    .size(12.0)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                        }
+                    });
+                }
+            }
+
+            // Inline Approval Cards
+            for req in &approvals_snapshot {
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(Palette::WARNING_BG)
+                    .stroke(Stroke::new(1.3, Palette::WARNING))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} Approbation requise : {}",
+                                    regular::WARNING,
+                                    req.summary
+                                ))
+                                .strong()
+                                .color(Palette::WARNING),
+                            );
+                        });
+                        if !req.detail.is_empty() {
+                            ui.add_space(4.0);
+                            Frame::new()
+                                .fill(Palette::CANVAS)
+                                .corner_radius(6)
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(format!("approval_detail_{}", req.id))
+                                        .max_height(180.0)
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(&req.detail)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(Palette::TEXT_PRIMARY),
+                                            );
+                                        });
+                                });
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(format!("{} Autoriser 1×", regular::CHECK))
+                                .clicked()
+                            {
+                                state.send_cmd(UiCommand::ResolveApproval {
+                                    request_id: req.id.clone(),
+                                    decision: ApprovalDecision::AllowOnce,
+                                });
+                            }
+                            if ui.button("Autoriser pour cette session").clicked() {
+                                state.send_cmd(UiCommand::ResolveApproval {
+                                    request_id: req.id.clone(),
+                                    decision: ApprovalDecision::AllowSession,
+                                });
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{} Refuser", regular::X))
+                                            .color(Palette::DANGER),
+                                    )
+                                    .fill(Palette::DANGER_BG),
+                                )
+                                .clicked()
+                            {
+                                state.send_cmd(UiCommand::ResolveApproval {
+                                    request_id: req.id.clone(),
+                                    decision: ApprovalDecision::Reject,
+                                });
+                            }
+                        });
+                    });
+            }
+
+            ui.add_space(16.0);
+        });
+
+    // Track whether the user scrolled away from the bottom.
+    let max_scroll = (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
+    if max_scroll > 20.0 {
+        state.stick_to_bottom = scroll_output.state.clamped_offset().y >= max_scroll - 28.0;
+    } else {
+        state.stick_to_bottom = true;
+    }
+
+    if !state.stick_to_bottom {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .small_button(format!("{} Revenir en bas", regular::ARROW_DOWN))
+                    .clicked()
+                {
+                    state.stick_to_bottom = true;
+                    state.scroll_to_bottom_requested = true;
+                }
+            });
+        });
+    }
+
+    if let Some(txt) = copy_text {
+        state.copy_to_clipboard(&txt);
+    }
+    if let Some(prompt) = starter_prompt {
+        state.send_cmd(UiCommand::SendPrompt { text: prompt });
+    }
+}
+
+fn show_welcome_hero(ui: &mut egui::Ui, state: &UiState) -> (Option<String>, bool) {
+    let mut chosen = None;
+    let mut open_dir = false;
+    ui.add_space(36.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new(format!("{} rust-harness", regular::LIGHTNING))
+                .size(26.0)
+                .strong()
+                .color(Palette::ACCENT),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Agent de codage IA 100 % local · {} · RX 6950 XT Vulkan",
+                state.config.llama.display_model_name()
+            ))
+            .size(13.5)
+            .color(Palette::TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!("Dossier actif : {}", state.workspace.display()))
+                .size(12.0)
+                .color(Palette::TEXT_DIM),
+        );
+        ui.add_space(12.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("{} Ouvrir un dossier (Ctrl+O)", regular::FOLDER))
+                        .size(12.5)
+                        .color(Palette::ACCENT),
+                )
+                .fill(Palette::ACCENT_SOFT)
+                .stroke(Stroke::new(1.0, Palette::ACCENT.gamma_multiply(0.6))),
+            )
+            .clicked()
+        {
+            open_dir = true;
+        }
+        ui.add_space(16.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space((ui.available_width() - 560.0).max(0.0) / 2.0);
+            for (title, prompt) in [
+                (
+                    "Explorer l'architecture",
+                    "Explore ce workspace avec `glob` et `read_file` et résume l'architecture.",
+                ),
+                (
+                    "Vérifier compilation & tests",
+                    "Lance `cargo check` via `shell` et analyse d'éventuels avertissements.",
+                ),
+                (
+                    "Revue git locale",
+                    "Inspecte `git_status` et `git_diff` puis propose les prochaines améliorations.",
+                ),
+            ] {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{} {title}", regular::SPARKLE)).size(12.5),
+                        )
+                        .fill(Palette::CARD)
+                        .stroke(Stroke::new(1.0, Palette::BORDER)),
+                    )
+                    .clicked()
+                {
+                    chosen = Some(prompt.to_owned());
+                }
+            }
+        });
+    });
+    (chosen, open_dir)
+}
+
+fn show_user_card(ui: &mut egui::Ui, text: &str) {
+    Frame::new()
+        .fill(Palette::ACCENT_SOFT)
+        .stroke(Stroke::new(1.0, Palette::ACCENT.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("VOUS")
+                        .size(10.5)
+                        .strong()
+                        .color(Palette::ACCENT),
+                );
+            });
+            ui.add_space(2.0);
+            ui.label(RichText::new(text).size(13.5).color(Palette::TEXT_PRIMARY));
+        });
+}
+
+fn show_thinking_card(
+    ui: &mut egui::Ui,
+    header: String,
+    body: &str,
+    expanded: bool,
+    streaming: bool,
+) -> bool {
+    let mut toggled = false;
+    Frame::new()
+        .fill(Palette::THINKING_BG)
+        .stroke(Stroke::new(1.0, Palette::THINKING.gamma_multiply(0.45)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if streaming {
+                    ui.spinner();
+                }
+                let caret = if expanded {
+                    regular::CARET_DOWN
+                } else {
+                    regular::CARET_RIGHT
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{caret} {} {header}", regular::BRAIN))
+                                .size(12.0)
+                                .color(Palette::THINKING)
+                                .strong(),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    toggled = true;
+                }
+            });
+            if expanded {
+                ui.add_space(4.0);
+                ui.label(RichText::new(body).size(12.0).color(Palette::TEXT_MUTED));
+            }
+        });
+    toggled
+}
+
+fn show_assistant_markdown_card(
+    ui: &mut egui::Ui,
+    cache: &mut egui_commonmark::CommonMarkCache,
+    content: &str,
+    usage: Option<&harness_protocol::TokenUsage>,
+) -> Option<String> {
+    let mut copy_out = None;
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{} ASSISTANT", regular::SPARKLE))
+                    .size(10.5)
+                    .strong()
+                    .color(Palette::SUCCESS),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .small_button(format!("{} Copier", regular::COPY))
+                    .clicked()
+                {
+                    copy_out = Some(content.to_owned());
+                }
+                if let Some(u) = usage
+                    && u.completion_tokens > 0
+                {
+                    let tps = u
+                        .gen_tok_s
+                        .map(|g| format!(" · {g:.1} t/s"))
+                        .unwrap_or_default();
+                    ui.label(
+                        RichText::new(format!("{} tok{tps}", u.completion_tokens))
+                            .size(10.5)
+                            .color(Palette::TEXT_DIM),
+                    );
+                }
+            });
+        });
+        ui.add_space(4.0);
+        CommonMarkViewer::new().show(ui, cache, content);
+    });
+    copy_out
+}
+
+fn show_tool_card(
+    ui: &mut egui::Ui,
+    tc: &harness_protocol::ToolCallRecord,
+    result: Option<&ToolResultRecord>,
+    expanded: bool,
+) -> bool {
+    let mut toggled = false;
+    let (status_col, status_bg, badge_txt) = match result {
+        Some(r) if r.ok => (
+            Palette::SUCCESS,
+            Palette::SUCCESS_BG,
+            format!("{} {}ms", regular::CHECK, r.duration_ms),
+        ),
+        Some(r) => (
+            Palette::DANGER,
+            Palette::DANGER_BG,
+            format!("{} err {}ms", regular::X, r.duration_ms),
+        ),
+        None => (Palette::ACCENT, Palette::ACCENT_SOFT, "en cours".to_owned()),
+    };
+
+    let arg_preview = tc
+        .arguments
+        .get("path")
+        .or_else(|| tc.arguments.get("command"))
+        .or_else(|| tc.arguments.get("pattern"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    Frame::new()
+        .fill(Palette::CARD)
+        .stroke(Stroke::new(1.0, Palette::BORDER))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let caret = if expanded {
+                    regular::CARET_DOWN
+                } else {
+                    regular::CARET_RIGHT
+                };
+                let icon = match tc.name.as_str() {
+                    "shell" => regular::TERMINAL,
+                    "read_file" | "edit_file" | "write_file" | "apply_patch" => regular::FILE_CODE,
+                    "grep" | "glob" => regular::MAGNIFYING_GLASS,
+                    _ => regular::WRENCH,
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{caret} {icon} {}", tc.name))
+                                .size(12.5)
+                                .strong()
+                                .color(Palette::TEXT_PRIMARY),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    toggled = true;
+                }
+                if !arg_preview.is_empty() {
+                    let clipped: String = arg_preview.chars().take(65).collect();
+                    ui.label(
+                        RichText::new(clipped)
+                            .monospace()
+                            .size(11.5)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let _ = pill_badge(ui, &badge_txt, status_col, status_bg);
+                });
+            });
+
+            if expanded {
+                ui.add_space(4.0);
+                if let Some(res) = result {
+                    if let Some(diff) = &res.diff_preview {
+                        render_compact_diff(ui, diff);
+                    } else {
+                        let clipped: String = res.content.chars().take(3_000).collect();
+                        Frame::new()
+                            .fill(Palette::CANVAS)
+                            .corner_radius(5)
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(clipped)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(Palette::TEXT_PRIMARY),
+                                );
+                            });
+                    }
+                    if let Some(sp) = &res.spill_path {
+                        ui.label(
+                            RichText::new(format!("Sortie complète: {}", sp.display()))
+                                .size(11.0)
+                                .color(Palette::TEXT_DIM),
+                        );
+                    }
+                }
+            }
+        });
+    toggled
+}
+
+pub fn render_compact_diff(ui: &mut egui::Ui, unified_diff: &str) {
+    Frame::new()
+        .fill(Palette::CANVAS)
+        .corner_radius(5)
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for line in unified_diff.lines().take(60) {
+                let (fg, bg) = if line.starts_with('+') && !line.starts_with("+++") {
+                    (Palette::SUCCESS, Some(Palette::SUCCESS_BG))
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    (Palette::DANGER, Some(Palette::DANGER_BG))
+                } else if line.starts_with("@@") {
+                    (Palette::ACCENT, None)
+                } else {
+                    (Palette::TEXT_MUTED, None)
+                };
+                let mut rt = RichText::new(line).monospace().size(11.5).color(fg);
+                if let Some(b) = bg {
+                    rt = rt.background_color(b);
+                }
+                ui.label(rt);
+            }
+        });
+}
+
+fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
+    // Active `@` file autocomplete or `/` slash command popup above the composer
+    let trimmed_end = state.composer_input.trim_end();
+    if let Some(at_pos) = state.composer_input.rfind('@') {
+        let token = &state.composer_input[at_pos + 1..];
+        if !token.contains(' ') && !token.contains('\n') {
+            let needle = token.to_lowercase();
+            let matches: Vec<String> = state
+                .workspace_files
+                .iter()
+                .filter(|f| !f.is_dir && f.rel_path.to_lowercase().contains(&needle))
+                .take(8)
+                .map(|f| f.rel_path.clone())
+                .collect();
+            if !matches.is_empty() {
+                Frame::new()
+                    .fill(Palette::CARD)
+                    .stroke(Stroke::new(1.0, Palette::BORDER_ACTIVE))
+                    .corner_radius(6)
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        for m in matches {
+                            if ui
+                                .selectable_label(false, format!("{} {m}", regular::FILE_CODE))
+                                .clicked()
+                            {
+                                state.composer_input.truncate(at_pos + 1);
+                                state.composer_input.push_str(&m);
+                                state.composer_input.push(' ');
+                            }
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+        }
+    } else if trimmed_end.starts_with('/') && !trimmed_end.contains(' ') {
+        let needle = trimmed_end.to_lowercase();
+        let matches: Vec<(&str, &str)> = SLASH_COMMANDS
+            .iter()
+            .copied()
+            .filter(|(c, _)| c.starts_with(&needle))
+            .collect();
+        if !matches.is_empty() {
+            Frame::new()
+                .fill(Palette::CARD)
+                .stroke(Stroke::new(1.0, Palette::BORDER_ACTIVE))
+                .corner_radius(6)
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    for (cmd, desc) in matches {
+                        if ui
+                            .selectable_label(false, format!("{cmd}  —  {desc}"))
+                            .clicked()
+                        {
+                            state.composer_input = format!("{cmd} ");
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+        }
+    }
+
+    // Sticky alert if an approval card is pending while scrolled up
+    if !state.pending_approvals.is_empty() && !state.stick_to_bottom {
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!(
+                        "{} Approbation requise — aller en bas",
+                        regular::WARNING
+                    ))
+                    .size(12.0)
+                    .strong()
+                    .color(Palette::WARNING),
+                )
+                .fill(Palette::WARNING_BG)
+                .stroke(Stroke::new(1.0, Palette::WARNING)),
+            )
+            .clicked()
+        {
+            state.stick_to_bottom = true;
+            state.scroll_to_bottom_requested = true;
+        }
+        ui.add_space(4.0);
+    }
+
+    // Queued steer / followup status pills
+    if state.queued_steer > 0 || state.queued_followup > 0 || state.paused {
+        ui.horizontal(|ui| {
+            if state.paused {
+                let _ = pill_badge(ui, "PAUSE (F6)", Palette::WARNING, Palette::WARNING_BG);
+            }
+            if state.queued_steer > 0 {
+                let _ = pill_badge(
+                    ui,
+                    &format!("Steer en attente: {}", state.queued_steer),
+                    Palette::ACCENT,
+                    Palette::ACCENT_SOFT,
+                );
+            }
+            if state.queued_followup > 0 {
+                let _ = pill_badge(
+                    ui,
+                    &format!("File d'attente: {}", state.queued_followup),
+                    Palette::TEXT_MUTED,
+                    Palette::CARD,
+                );
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    Frame::new()
+        .fill(Palette::CARD)
+        .stroke(Stroke::new(1.0, Palette::BORDER_ACTIVE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            let prev_len = state.composer_input.len();
+            let had_paste_event =
+                ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut state.composer_input)
+                    .id_salt("main_composer_input")
+                    .desired_width(ui.available_width())
+                    .desired_rows(3)
+                    .frame(Frame::new())
+                    .hint_text(
+                        "Demander une modification, @fichier, /compact, /goal <objectif>…",
+                    ),
+            );
+
+            // Reliable Windows Ctrl+V fallback when winit/egui did not emit Event::Paste
+            let ctrl_v =
+                resp.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(Key::V));
+            if ctrl_v
+                && !had_paste_event
+                && state.composer_input.len() == prev_len
+                && let Some(pasted) = state
+                    .clipboard
+                    .as_mut()
+                    .and_then(|cb| cb.get_text().ok())
+                && !pasted.is_empty()
+            {
+                state.composer_input.push_str(&pasted);
+            }
+
+            // Collapse huge pastes (> 1000 chars or > 12 lines) into `[Collé X Ko]` chips (`a0lite` pépite)
+            let delta = state.composer_input.len().saturating_sub(prev_len);
+            if delta > 1_000 {
+                let pasted = state.composer_input[prev_len..].to_owned();
+                let kb = (pasted.len() as f32 / 1024.0).max(1.0);
+                let chip = format!("[Collé {kb:.1} Ko #{}]", state.collapsed_pastes.len() + 1);
+                state.composer_input.truncate(prev_len);
+                state.composer_input.push_str(&chip);
+                state.collapsed_pastes.push(CollapsedPaste {
+                    label: chip,
+                    full_text: pasted,
+                });
+            }
+
+            // Keyboard handling when composer has focus
+            if resp.has_focus() {
+                let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                let shift = ui.input(|i| i.modifiers.shift);
+                let tab = ui.input(|i| i.key_pressed(Key::Tab));
+                let f2 = ui.input(|i| i.key_pressed(Key::F2));
+
+                if enter && !shift {
+                    // Undo the newline egui inserted when Enter was pressed.
+                    if state.composer_input.ends_with('\n') {
+                        state.composer_input.pop();
+                    }
+                    state.submit_composer(false, false);
+                } else if tab && state.busy {
+                    state.submit_composer(true, false);
+                } else if f2 {
+                    state.submit_composer(false, true);
+                }
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(
+                        "Entrée: Envoyer/Steer · Shift+Entrée: Ligne · Tab: File · F2: Interrompre · F6: Pause · Ctrl+K: Palette",
+                    )
+                    .size(10.5)
+                    .color(Palette::TEXT_DIM),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let send_lbl = if state.busy {
+                        format!("{} Steer", regular::PAPER_PLANE_RIGHT)
+                    } else {
+                        format!("{} Envoyer", regular::PAPER_PLANE_RIGHT)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(send_lbl).color(Palette::CANVAS).strong())
+                                .fill(Palette::ACCENT),
+                        )
+                        .clicked()
+                    {
+                        state.submit_composer(false, false);
+                    }
+                });
+            });
+        });
+}

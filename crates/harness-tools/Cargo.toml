@@ -1,0 +1,27 @@
+[package]
+name = "harness-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dunce.workspace = true
+globset.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+harness-llama.workspace = true
+harness-protocol.workspace = true
+ignore.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+strsim.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+windows-sys.workspace = true

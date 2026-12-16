@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/harness-protocol",
+    "crates/harness-llama",
+    "crates/harness-tools",
+    "crates/harness-core",
+    "crates/harness-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+harness-protocol = { path = "crates/harness-protocol" }
+harness-llama = { path = "crates/harness-llama" }
+harness-tools = { path = "crates/harness-tools" }
+harness-core = { path = "crates/harness-core" }
+
+# UI (egui 0.38 GPU-native)
+eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts"] }
+egui = "0.38.1"
+egui-phosphor = "0.15.0"
+egui_commonmark = { version = "0.27.0", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting"] }
+syntect = "5.3.0"
+rfd = "0.18.0"
+arboard = "3.7.0"
+
+# Async & HTTP
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+futures-util = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "charset", "http2"] }
+
+# Storage & System
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# Tools & Text
+ignore = "0.4.35"
+grep-searcher = "0.1.18"
+grep-regex = "0.1.15"
+globset = "0.4.22"
+similar = "3.3.0"
+strsim = "0.11.1"
+flate2 = "1.1.11"
+dunce = "1.0.5"
+regex = "1.13.2"
+
+# CLI, Config, Serde & Utils
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+directories = "6.0.0"
+sha2 = "0.11.3"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+anyhow = "1.0.105"
+parking_lot = "0.13.0"

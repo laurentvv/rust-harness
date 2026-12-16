@@ -1,0 +1,940 @@
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use harness_llama::{ChatMessage, OpenAiFunctionCall, OpenAiToolCall};
+use harness_protocol::{
+    CheckpointInfo, DiffFileSummary, EventPayload, RewindMode, SessionEvent, SessionInfo, SurfaceOp,
+};
+use harness_tools::build_unified_diff;
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// SQLite WAL-backed append-only EventStore with surface projection, branching, and 3-way rewind.
+pub struct EventStore {
+    conn: Mutex<Connection>,
+}
+
+impl EventStore {
+    /// Opens or creates the SQLite EventStore under `<workspace>/.rust-harness/sessions.db`.
+    pub fn open_for_workspace(workspace: &Path) -> Result<Self> {
+        let dir = workspace.join(".rust-harness");
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+        Self::open_path(&dir.join("sessions.db"))
+    }
+
+    /// Opens or creates an EventStore at an explicit path (or `:memory:` in tests).
+    pub fn open_path(db_path: &Path) -> Result<Self> {
+        let conn = Connection::open(db_path)
+            .with_context(|| format!("failed to open sqlite {}", db_path.display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                workspace_path TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                active_leaf_seq INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS events (
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                parent_seq INTEGER,
+                timestamp TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                surface_op_json TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (session_id, seq),
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                turn_seq INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                existed_before INTEGER NOT NULL,
+                before_content TEXT,
+                after_content TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS usage_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                cached_tokens INTEGER NOT NULL,
+                completion_tokens INTEGER NOT NULL,
+                reasoning_tokens INTEGER NOT NULL,
+                prompt_tok_s REAL,
+                gen_tok_s REAL,
+                duration_ms INTEGER NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+            ",
+        )
+        .context("failed to initialize sqlite schema")?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Creates a new root or branched session.
+    pub fn create_session(
+        &self,
+        workspace: &Path,
+        title: &str,
+        parent_id: Option<&str>,
+    ) -> Result<SessionInfo> {
+        let now = Utc::now();
+        let id = Uuid::new_v4().to_string();
+        let ws = workspace.to_string_lossy().into_owned();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO sessions (id, parent_id, workspace_path, title, created_at, updated_at, active_leaf_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![id, parent_id, ws, title, now.to_rfc3339(), now.to_rfc3339()],
+        )?;
+        Ok(SessionInfo {
+            id,
+            parent_id: parent_id.map(ToOwned::to_owned),
+            workspace_path: workspace.to_path_buf(),
+            title: title.to_owned(),
+            created_at: now,
+            updated_at: now,
+            active_leaf_seq: 0,
+            event_count: 0,
+        })
+    }
+
+    /// Lists all sessions for a workspace ordered by newest activity.
+    pub fn list_sessions(&self, workspace: &Path) -> Result<Vec<SessionInfo>> {
+        let ws = workspace.to_string_lossy().into_owned();
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.parent_id, s.workspace_path, s.title, s.created_at, s.updated_at,
+                    s.active_leaf_seq,
+                    (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id) as cnt
+             FROM sessions s
+             WHERE s.workspace_path = ?1
+             ORDER BY s.updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![ws], |row| {
+            let created_str: String = row.get(4)?;
+            let updated_str: String = row.get(5)?;
+            Ok(SessionInfo {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                workspace_path: PathBuf::from(row.get::<_, String>(2)?),
+                title: row.get(3)?,
+                created_at: DateTime::parse_from_rfc3339(&created_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                updated_at: DateTime::parse_from_rfc3339(&updated_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                active_leaf_seq: row.get(6)?,
+                event_count: row.get(7)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Deletes a session by ID.
+    pub fn delete_session(&self, session_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        Ok(())
+    }
+
+    /// Updates session title.
+    pub fn rename_session(&self, session_id: &str, title: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![title, Utc::now().to_rfc3339(), session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Appends a new event to `session_id` and advances `active_leaf_seq`.
+    pub fn append_event(
+        &self,
+        session_id: &str,
+        surface_op: SurfaceOp,
+        payload: EventPayload,
+    ) -> Result<SessionEvent> {
+        let now = Utc::now();
+        let conn = self.conn.lock();
+        let max_seq: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(seq) FROM events WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let seq = max_seq.map_or(1, |s| s + 1);
+        let parent_seq = max_seq;
+        let event_type = payload_kind(&payload);
+        let surface_op_json = serde_json::to_string(&surface_op)?;
+        let payload_json = serde_json::to_string(&payload)?;
+
+        conn.execute(
+            "INSERT INTO events (session_id, seq, parent_seq, timestamp, event_type, surface_op_json, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                session_id,
+                seq,
+                parent_seq,
+                now.to_rfc3339(),
+                event_type,
+                surface_op_json,
+                payload_json
+            ],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET active_leaf_seq = ?1, updated_at = ?2 WHERE id = ?3",
+            params![seq, now.to_rfc3339(), session_id],
+        )?;
+
+        if let EventPayload::AssistantMessage { usage, .. } = &payload {
+            let _ = conn.execute(
+                "INSERT INTO usage_metrics (session_id, seq, prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens, prompt_tok_s, gen_tok_s, duration_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    session_id,
+                    seq,
+                    usage.prompt_tokens,
+                    usage.cached_tokens,
+                    usage.completion_tokens,
+                    usage.reasoning_tokens,
+                    usage.prompt_tok_s,
+                    usage.gen_tok_s,
+                    usage.duration_ms as i64
+                ],
+            );
+        }
+
+        Ok(SessionEvent {
+            session_id: session_id.to_owned(),
+            seq,
+            parent_seq,
+            timestamp: now,
+            surface_op,
+            payload,
+        })
+    }
+
+    /// Loads all events for `session_id` up to `active_leaf_seq` in sequence order.
+    pub fn load_events(&self, session_id: &str) -> Result<Vec<SessionEvent>> {
+        let conn = self.conn.lock();
+        let leaf: i64 = conn
+            .query_row(
+                "SELECT active_leaf_seq FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(i64::MAX);
+
+        let mut stmt = conn.prepare(
+            "SELECT session_id, seq, parent_seq, timestamp, surface_op_json, payload_json
+             FROM events
+             WHERE session_id = ?1 AND seq <= ?2
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id, leaf], |row| {
+            let ts: String = row.get(3)?;
+            let op_json: String = row.get(4)?;
+            let pl_json: String = row.get(5)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                ts,
+                op_json,
+                pl_json,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let (sid, seq, parent_seq, ts, op_json, pl_json) = r?;
+            let surface_op: SurfaceOp = serde_json::from_str(&op_json)?;
+            let payload: EventPayload = serde_json::from_str(&pl_json)?;
+            let timestamp = DateTime::parse_from_rfc3339(&ts)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            out.push(SessionEvent {
+                session_id: sid,
+                seq,
+                parent_seq,
+                timestamp,
+                surface_op,
+                payload,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Crash recovery (`ToolCallRecovery` from `deepseek-harness` / `ZCode`):
+    /// if a session stopped mid-tool-batch leaving dangling `tool_calls` without matching `ToolResult`s,
+    /// appends synthetic interrupted results so history stays valid on cold resume.
+    pub fn recover_dangling_tool_calls(&self, session_id: &str) -> Result<usize> {
+        let events = self.load_events(session_id)?;
+        let mut pending: Vec<(String, String)> = Vec::new();
+        let mut resolved = HashSet::new();
+
+        for ev in &events {
+            match &ev.payload {
+                EventPayload::AssistantMessage { tool_calls, .. } => {
+                    for tc in tool_calls {
+                        pending.push((tc.id.clone(), tc.name.clone()));
+                    }
+                }
+                EventPayload::ToolResult(tr) => {
+                    resolved.insert(tr.tool_call_id.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let mut recovered = 0usize;
+        for (id, name) in pending {
+            if !resolved.contains(&id) {
+                self.append_event(
+                    session_id,
+                    SurfaceOp::Append,
+                    EventPayload::ToolResult(harness_protocol::ToolResultRecord {
+                        tool_call_id: id,
+                        tool_name: name,
+                        ok: false,
+                        content: render_tool_result_content(
+                            false,
+                            "[TOOL_OUTCOME_UNKNOWN: Previous run was interrupted before this tool completed.]",
+                        ),
+                        diff_preview: None,
+                        spill_path: None,
+                        duration_ms: 0,
+                    }),
+                )?;
+                recovered += 1;
+            }
+        }
+        Ok(recovered)
+    }
+
+    /// Forks a session from `from_seq` into a brand-new branch session, copying events & checkpoints up to `from_seq`.
+    pub fn fork_session(
+        &self,
+        source_session_id: &str,
+        from_seq: i64,
+        title: Option<&str>,
+    ) -> Result<SessionInfo> {
+        let source_events = self.load_events(source_session_id)?;
+        let conn = self.conn.lock();
+        let (ws_path, src_title): (String, String) = conn.query_row(
+            "SELECT workspace_path, title FROM sessions WHERE id = ?1",
+            params![source_session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let new_id = Uuid::new_v4().to_string();
+        let now = Utc::now();
+        let branch_title = title
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("{src_title} (branch @{from_seq})"));
+
+        let mut leaf = 0i64;
+        conn.execute(
+            "INSERT INTO sessions (id, parent_id, workspace_path, title, created_at, updated_at, active_leaf_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![
+                new_id,
+                source_session_id,
+                ws_path,
+                branch_title,
+                now.to_rfc3339(),
+                now.to_rfc3339()
+            ],
+        )?;
+
+        for ev in source_events.into_iter().filter(|e| e.seq <= from_seq) {
+            leaf = leaf.max(ev.seq);
+            conn.execute(
+                "INSERT INTO events (session_id, seq, parent_seq, timestamp, event_type, surface_op_json, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    new_id,
+                    ev.seq,
+                    ev.parent_seq,
+                    ev.timestamp.to_rfc3339(),
+                    payload_kind(&ev.payload),
+                    serde_json::to_string(&ev.surface_op)?,
+                    serde_json::to_string(&ev.payload)?
+                ],
+            )?;
+        }
+        conn.execute(
+            "UPDATE sessions SET active_leaf_seq = ?1 WHERE id = ?2",
+            params![leaf, new_id],
+        )?;
+
+        Ok(SessionInfo {
+            id: new_id,
+            parent_id: Some(source_session_id.to_owned()),
+            workspace_path: PathBuf::from(ws_path),
+            title: branch_title,
+            created_at: now,
+            updated_at: now,
+            active_leaf_seq: leaf,
+            event_count: leaf,
+        })
+    }
+
+    /// Records a file checkpoint snapshot before/after a file-mutating tool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_checkpoint(
+        &self,
+        session_id: &str,
+        turn_seq: i64,
+        label: &str,
+        file_path: &Path,
+        existed_before: bool,
+        before_content: Option<&str>,
+        after_content: Option<&str>,
+    ) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO checkpoints (session_id, turn_seq, label, file_path, existed_before, before_content, after_content, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                session_id,
+                turn_seq,
+                label,
+                file_path.to_string_lossy().into_owned(),
+                i64::from(existed_before),
+                before_content,
+                after_content,
+                now
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Lists checkpoints for a session ordered newest first.
+    pub fn list_checkpoints(&self, session_id: &str) -> Result<Vec<CheckpointInfo>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, turn_seq, label, file_path, created_at
+             FROM checkpoints
+             WHERE session_id = ?1
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            let ts: String = row.get(5)?;
+            Ok(CheckpointInfo {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                turn_seq: row.get(2)?,
+                label: row.get(3)?,
+                file_paths: vec![PathBuf::from(row.get::<_, String>(4)?)],
+                created_at: DateTime::parse_from_rfc3339(&ts)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Computes live per-file diff summaries across the session's checkpoints (first before -> latest after).
+    pub fn session_diffs(
+        &self,
+        session_id: &str,
+        workspace: &Path,
+    ) -> Result<Vec<DiffFileSummary>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT file_path, existed_before, before_content, after_content
+             FROM checkpoints
+             WHERE session_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? != 0,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+
+        let mut by_file: BTreeMap<PathBuf, (Option<String>, Option<String>)> = BTreeMap::new();
+        for r in rows {
+            let (path_str, _existed, before, after) = r?;
+            let path = PathBuf::from(path_str);
+            by_file
+                .entry(path)
+                .and_modify(|entry| {
+                    entry.1 = after.clone();
+                })
+                .or_insert((before, after));
+        }
+
+        let mut out = Vec::new();
+        for (path, (before, after)) in by_file {
+            let before_str = before.as_deref().unwrap_or("");
+            let after_str = after.as_deref().unwrap_or("");
+            if before_str == after_str {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(workspace)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let (unified, added, removed) = build_unified_diff(before_str, after_str, &rel);
+            out.push(DiffFileSummary {
+                path,
+                added_lines: added,
+                removed_lines: removed,
+                unified_diff: unified,
+                before_content: before,
+                after_content: after,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Reverts a single file back to its earliest recorded `before_content` in this session.
+    pub fn revert_file_to_session_start(&self, session_id: &str, file_path: &Path) -> Result<()> {
+        let target_str = file_path.to_string_lossy().into_owned();
+        let row: Option<(i64, Option<String>)> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT existed_before, before_content FROM checkpoints
+                 WHERE session_id = ?1 AND file_path = ?2
+                 ORDER BY id ASC LIMIT 1",
+                params![session_id, target_str],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        };
+        let Some((existed_before, before_content)) = row else {
+            bail!("No checkpoint found for {}", file_path.display());
+        };
+        if existed_before != 0 {
+            let text = before_content.unwrap_or_default();
+            if let Some(parent) = file_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(file_path, text.as_bytes())?;
+        } else if file_path.exists() {
+            std::fs::remove_file(file_path)?;
+        }
+        Ok(())
+    }
+
+    /// Three-way rewind (ported from ZCode `workspace-checkpoints.ts`):
+    /// restores workspace files for all checkpoints >= `checkpoint_id` (newest to oldest)
+    /// BEFORE truncating conversation events, so a filesystem error aborts cleanly.
+    pub fn rewind(&self, session_id: &str, checkpoint_id: i64, mode: RewindMode) -> Result<i64> {
+        let (target_turn_seq, to_restore) = {
+            let conn = self.conn.lock();
+            let turn_seq: i64 = conn
+                .query_row(
+                    "SELECT turn_seq FROM checkpoints WHERE id = ?1 AND session_id = ?2",
+                    params![checkpoint_id, session_id],
+                    |r| r.get(0),
+                )
+                .context("checkpoint not found")?;
+            let mut stmt = conn.prepare(
+                "SELECT file_path, existed_before, before_content
+                 FROM checkpoints
+                 WHERE session_id = ?1 AND id >= ?2
+                 ORDER BY id DESC",
+            )?;
+            let rows = stmt.query_map(params![session_id, checkpoint_id], |r| {
+                Ok((
+                    PathBuf::from(r.get::<_, String>(0)?),
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let collected = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            (turn_seq, collected)
+        };
+
+        if matches!(mode, RewindMode::Workspace | RewindMode::Both) {
+            for (path, existed_before, before_content) in &to_restore {
+                if *existed_before {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(path, before_content.as_deref().unwrap_or("").as_bytes())
+                        .with_context(|| format!("failed to restore {}", path.display()))?;
+                } else if path.exists() {
+                    std::fs::remove_file(path)
+                        .with_context(|| format!("failed to remove {}", path.display()))?;
+                }
+            }
+            let conn = self.conn.lock();
+            conn.execute(
+                "DELETE FROM checkpoints WHERE session_id = ?1 AND id >= ?2",
+                params![session_id, checkpoint_id],
+            )?;
+        }
+
+        if matches!(mode, RewindMode::Conversation | RewindMode::Both) {
+            let rewind_seq = (target_turn_seq - 1).max(0);
+            let conn = self.conn.lock();
+            conn.execute(
+                "DELETE FROM events WHERE session_id = ?1 AND seq > ?2",
+                params![session_id, rewind_seq],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET active_leaf_seq = ?1, updated_at = ?2 WHERE id = ?3",
+                params![rewind_seq, Utc::now().to_rfc3339(), session_id],
+            )?;
+            return Ok(rewind_seq);
+        }
+
+        Ok(target_turn_seq)
+    }
+
+    /// Projects the append-only event log into deterministic `ChatMessage` history for `llama-server`.
+    ///
+    /// Guarantees byte-identical rendering across turns so the `llama.cpp` KV-cache prefix stays warm.
+    #[must_use]
+    pub fn derive_messages(
+        events: &[SessionEvent],
+        system_prompt: &str,
+        clear_tool_results_before_idx: Option<usize>,
+        prune_old_reasoning_turns: Option<usize>,
+    ) -> Vec<ChatMessage> {
+        let active_events = active_surface_events(events);
+
+        let mut msgs = Vec::with_capacity(active_events.len() + 1);
+        msgs.push(ChatMessage {
+            role: "system".to_owned(),
+            content: Some(system_prompt.to_owned()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+        });
+
+        let mut tool_result_positions = Vec::new();
+        let mut assistant_positions = Vec::new();
+        let mut emitted_tool_call_ids: HashSet<String> = HashSet::new();
+
+        for ev in active_events {
+            match &ev.payload {
+                EventPayload::UserMessage { text, .. } => {
+                    msgs.push(ChatMessage {
+                        role: "user".to_owned(),
+                        content: Some(text.clone()),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                }
+                EventPayload::CompactionSummary {
+                    summary,
+                    read_files,
+                    modified_files,
+                } => {
+                    let mut body =
+                        format!("<compaction-summary>\n{summary}\n</compaction-summary>");
+                    if !read_files.is_empty() || !modified_files.is_empty() {
+                        body.push_str(&format!(
+                            "\nRead files: {}\nModified files: {}",
+                            read_files.join(", "),
+                            modified_files.join(", ")
+                        ));
+                    }
+                    msgs.push(ChatMessage {
+                        role: "user".to_owned(),
+                        content: Some(body),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                }
+                EventPayload::AssistantMessage {
+                    reasoning,
+                    content,
+                    tool_calls,
+                    ..
+                } => {
+                    let tc_wire = if tool_calls.is_empty() {
+                        None
+                    } else {
+                        for tc in tool_calls {
+                            emitted_tool_call_ids.insert(tc.id.clone());
+                        }
+                        Some(
+                            tool_calls
+                                .iter()
+                                .map(|tc| OpenAiToolCall {
+                                    id: tc.id.clone(),
+                                    kind: "function".to_owned(),
+                                    function: OpenAiFunctionCall {
+                                        name: tc.name.clone(),
+                                        arguments: tc.raw_arguments.clone().unwrap_or_else(|| {
+                                            serde_json::to_string(&tc.arguments)
+                                                .unwrap_or_else(|_| "{}".to_owned())
+                                        }),
+                                    },
+                                })
+                                .collect(),
+                        )
+                    };
+                    assistant_positions.push(msgs.len());
+                    msgs.push(ChatMessage {
+                        role: "assistant".to_owned(),
+                        content: if content.is_empty() && !tool_calls.is_empty() {
+                            None
+                        } else {
+                            Some(content.clone())
+                        },
+                        reasoning_content: if reasoning.is_empty() {
+                            None
+                        } else {
+                            Some(reasoning.clone())
+                        },
+                        tool_calls: tc_wire,
+                        tool_call_id: None,
+                    });
+                }
+                EventPayload::ToolResult(tr) => {
+                    if !emitted_tool_call_ids.contains(&tr.tool_call_id) {
+                        continue;
+                    }
+                    tool_result_positions.push(msgs.len());
+                    msgs.push(ChatMessage {
+                        role: "tool".to_owned(),
+                        content: Some(tr.content.clone()),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: Some(tr.tool_call_id.clone()),
+                    });
+                }
+                EventPayload::GuardTriggered { .. }
+                | EventPayload::CompactionPrune { .. }
+                | EventPayload::CheckpointCreated { .. }
+                | EventPayload::ApprovalAsked { .. }
+                | EventPayload::ApprovalDecided { .. }
+                | EventPayload::GoalStatus { .. }
+                | EventPayload::SystemNote { .. } => {}
+            }
+        }
+
+        // Apply Tier-1 Microcompact in projection only (keeps full tool outputs intact in SQLite).
+        if let Some(keep_recent_groups) = clear_tool_results_before_idx {
+            let cutoff = tool_result_positions
+                .len()
+                .saturating_sub(keep_recent_groups);
+            for &pos in &tool_result_positions[..cutoff] {
+                if let Some(msg) = msgs.get_mut(pos) {
+                    msg.content = Some("[Old tool result content cleared]".to_owned());
+                }
+            }
+        }
+
+        if let Some(keep_reasoning_turns) = prune_old_reasoning_turns {
+            let cutoff = assistant_positions
+                .len()
+                .saturating_sub(keep_reasoning_turns);
+            for &pos in &assistant_positions[..cutoff] {
+                if let Some(msg) = msgs.get_mut(pos) {
+                    msg.reasoning_content = None;
+                }
+            }
+        }
+
+        msgs
+    }
+}
+
+/// Returns the active event slice after applying the latest partial-prefix or full `SurfaceOp::Replace`.
+#[must_use]
+pub fn active_surface_events(events: &[SessionEvent]) -> Vec<&SessionEvent> {
+    let Some((rep_idx, end_seq)) = events.iter().enumerate().rev().find_map(|(idx, e)| {
+        if let SurfaceOp::Replace { end_seq, .. } = e.surface_op {
+            Some((idx, end_seq))
+        } else {
+            None
+        }
+    }) else {
+        return events.iter().collect();
+    };
+
+    let mut out = Vec::with_capacity(events.len());
+    out.push(&events[rep_idx]);
+    for (idx, ev) in events.iter().enumerate() {
+        if idx != rep_idx && ev.seq > end_seq {
+            out.push(ev);
+        }
+    }
+    out
+}
+
+/// Canonical deterministic tool-result serializer shared between live runs and replay
+/// (OpenFox KV-cache preservation invariant).
+#[must_use]
+pub fn render_tool_result_content(ok: bool, raw_output: &str) -> String {
+    let cleaned = strip_ansi(raw_output);
+    if ok || cleaned.starts_with("ERROR:") {
+        cleaned
+    } else {
+        format!("ERROR: {cleaned}")
+    }
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if ('@'..='~').contains(&nc) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn payload_kind(p: &EventPayload) -> &'static str {
+    match p {
+        EventPayload::UserMessage { .. } => "user_message",
+        EventPayload::AssistantMessage { .. } => "assistant_message",
+        EventPayload::ToolResult(_) => "tool_result",
+        EventPayload::CompactionPrune { .. } => "compaction_prune",
+        EventPayload::CompactionSummary { .. } => "compaction_summary",
+        EventPayload::CheckpointCreated { .. } => "checkpoint_created",
+        EventPayload::ApprovalAsked { .. } => "approval_asked",
+        EventPayload::ApprovalDecided { .. } => "approval_decided",
+        EventPayload::GuardTriggered { .. } => "guard_triggered",
+        EventPayload::GoalStatus { .. } => "goal_status",
+        EventPayload::SystemNote { .. } => "system_note",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_protocol::{FinishReason, TokenUsage};
+
+    #[test]
+    fn event_store_roundtrip_fork_and_3way_rewind() {
+        let ws = std::env::temp_dir().join(format!("rh_store_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let file = ws.join("app.rs");
+        std::fs::write(&file, "v1").unwrap();
+
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let sess = store.create_session(&ws, "Main", None).unwrap();
+
+        let e1 = store
+            .append_event(
+                &sess.id,
+                SurfaceOp::Append,
+                EventPayload::UserMessage {
+                    text: "change to v2".to_owned(),
+                    hidden: false,
+                },
+            )
+            .unwrap();
+        let cp1 = store
+            .record_checkpoint(
+                &sess.id,
+                e1.seq,
+                "edit app.rs",
+                &file,
+                true,
+                Some("v1"),
+                Some("v2"),
+            )
+            .unwrap();
+        std::fs::write(&file, "v2").unwrap();
+
+        store
+            .append_event(
+                &sess.id,
+                SurfaceOp::Append,
+                EventPayload::AssistantMessage {
+                    reasoning: String::new(),
+                    content: "done".to_owned(),
+                    tool_calls: Vec::new(),
+                    finish_reason: FinishReason::Stop,
+                    usage: TokenUsage::default(),
+                },
+            )
+            .unwrap();
+
+        // Fork at e1.seq
+        let branch = store
+            .fork_session(&sess.id, e1.seq, Some("Branch 1"))
+            .unwrap();
+        assert_eq!(store.load_events(&branch.id).unwrap().len(), 1);
+
+        // Rewind Both -> restores "v1" on disk and truncates conversation back before e1
+        store.rewind(&sess.id, cp1, RewindMode::Both).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
+        assert!(store.load_events(&sess.id).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn crash_recovery_closes_dangling_tool_calls() {
+        let ws = std::env::temp_dir().join(format!("rh_rec_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let sess = store.create_session(&ws, "Crash", None).unwrap();
+        store
+            .append_event(
+                &sess.id,
+                SurfaceOp::Append,
+                EventPayload::AssistantMessage {
+                    reasoning: String::new(),
+                    content: String::new(),
+                    tool_calls: vec![harness_protocol::ToolCallRecord {
+                        id: "tc_1".to_owned(),
+                        name: "shell".to_owned(),
+                        arguments: serde_json::json!({"command":"cargo test"}),
+                        raw_arguments: None,
+                    }],
+                    finish_reason: FinishReason::ToolCalls,
+                    usage: TokenUsage::default(),
+                },
+            )
+            .unwrap();
+
+        let fixed = store.recover_dangling_tool_calls(&sess.id).unwrap();
+        assert_eq!(fixed, 1);
+        assert_eq!(store.recover_dangling_tool_calls(&sess.id).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}
