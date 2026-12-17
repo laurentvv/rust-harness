@@ -3,13 +3,17 @@ use egui_commonmark::CommonMarkCache;
 use harness_protocol::{
     AgentUpdate, AppConfig, ApprovalRequest, BackgroundJobInfo, CheckpointInfo, CriterionItem,
     DiffFileSummary, EventPayload, LlamaMetrics, SessionEvent, SessionInfo, StreamDelta, TodoItem,
-    UiCommand,
+    ToolResultRecord, UiCommand,
 };
+use similar::ChangeTag;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+pub type CachedSbsDiff = (usize, u64, Vec<(ChangeTag, String)>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
@@ -88,6 +92,7 @@ pub struct UiState {
     pub live_tools: BTreeMap<usize, LiveToolBuffer>,
     pub live_started_at: Option<Instant>,
     pub prefill_progress: Option<(f32, usize, f32)>,
+    pub subagent_progress: Option<String>,
     pub expanded_thinking: HashSet<i64>,
     pub expanded_tools: HashSet<String>,
     pub expanded_compactions: HashSet<i64>,
@@ -106,6 +111,11 @@ pub struct UiState {
     pub workspace_path_input: String,
     pub workspace_files: Vec<WorkspaceFileEntry>,
     pub last_file_scan: Instant,
+    file_scan_tx: mpsc::UnboundedSender<(u64, Vec<WorkspaceFileEntry>)>,
+    file_scan_rx: mpsc::UnboundedReceiver<(u64, Vec<WorkspaceFileEntry>)>,
+    file_scan_gen: u64,
+    gguf_pick_tx: mpsc::UnboundedSender<PathBuf>,
+    gguf_pick_rx: mpsc::UnboundedReceiver<PathBuf>,
     pub stick_to_bottom: bool,
     pub scroll_to_bottom_requested: bool,
 
@@ -114,12 +124,19 @@ pub struct UiState {
     pub collapsed_pastes: Vec<CollapsedPaste>,
     pub show_command_palette: bool,
     pub palette_query: String,
+    pub palette_selected_idx: usize,
+    pub palette_just_opened: bool,
     pub show_settings_modal: bool,
     pub settings_draft: AppConfig,
     pub goal_input: String,
     pub show_goal_modal: bool,
+    pub preview_screenshot: Option<PathBuf>,
 
     // Caching & Rendering helpers
+    pub tool_results_by_id: Arc<HashMap<String, ToolResultRecord>>,
+    pub diff_version: u64,
+    pub cached_sbs_diff: Option<CachedSbsDiff>,
+    pub image_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
     pub markdown_cache: CommonMarkCache,
     pub highlighter: SyntaxHighlighter,
     pub toasts: Vec<ToastItem>,
@@ -133,6 +150,8 @@ impl UiState {
         cmd_tx: mpsc::UnboundedSender<UiCommand>,
         update_rx: mpsc::UnboundedReceiver<AgentUpdate>,
     ) -> Self {
+        let (file_scan_tx, file_scan_rx) = mpsc::unbounded_channel();
+        let (gguf_pick_tx, gguf_pick_rx) = mpsc::unbounded_channel();
         let mut s = Self {
             cmd_tx,
             update_rx,
@@ -163,6 +182,7 @@ impl UiState {
             live_tools: BTreeMap::new(),
             live_started_at: None,
             prefill_progress: None,
+            subagent_progress: None,
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
             expanded_compactions: HashSet::new(),
@@ -175,16 +195,28 @@ impl UiState {
             right_tab: RightTab::Diffs,
             file_filter: String::new(),
             workspace_files: Vec::new(),
-            last_file_scan: Instant::now(),
+            last_file_scan: Instant::now() - Duration::from_secs(10),
+            file_scan_tx,
+            file_scan_rx,
+            file_scan_gen: 0,
+            gguf_pick_tx,
+            gguf_pick_rx,
             stick_to_bottom: true,
             scroll_to_bottom_requested: true,
             composer_input: String::new(),
             collapsed_pastes: Vec::new(),
             show_command_palette: false,
             palette_query: String::new(),
+            palette_selected_idx: 0,
+            palette_just_opened: false,
             show_settings_modal: false,
             goal_input: String::new(),
             show_goal_modal: false,
+            preview_screenshot: None,
+            tool_results_by_id: Arc::new(HashMap::new()),
+            diff_version: 0,
+            cached_sbs_diff: None,
+            image_textures: HashMap::new(),
             markdown_cache: CommonMarkCache::default(),
             highlighter: SyntaxHighlighter::default(),
             toasts: Vec::new(),
@@ -213,11 +245,65 @@ impl UiState {
         });
     }
 
+    /// Opens the native GGUF model file picker on a background thread so the UI never freezes.
+    pub fn pick_gguf_model_async(&self) {
+        let tx = self.gguf_pick_tx.clone();
+        let start_dir = self
+            .settings_draft
+            .llama
+            .model_path
+            .parent()
+            .map(Path::to_path_buf);
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Sélectionner un modèle GGUF")
+                .add_filter("GGUF", &["gguf"]);
+            if let Some(dir) = start_dir
+                && dir.is_dir()
+            {
+                dialog = dialog.set_directory(&dir);
+            }
+            if let Some(file) = dialog.pick_file() {
+                let _ = tx.send(file);
+            }
+        });
+    }
+
     pub fn copy_to_clipboard(&mut self, text: &str) {
-        if let Some(cb) = &mut self.clipboard {
-            let _ = cb.set_text(text.to_owned());
+        let ok = self
+            .clipboard
+            .as_mut()
+            .is_some_and(|cb| cb.set_text(text.to_owned()).is_ok());
+        if ok {
+            self.push_toast("Copié dans le presse-papiers", false);
+        } else {
+            self.push_toast("Impossible d'accéder au presse-papiers", true);
         }
-        self.push_toast("Copié dans le presse-papiers", false);
+    }
+
+    /// Loads and caches a PNG screenshot as an `egui::TextureHandle` (decoded once per path).
+    pub fn get_or_load_texture(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+    ) -> Option<(egui::TextureId, egui::Vec2)> {
+        if !self.image_textures.contains_key(path) {
+            let loaded = image::open(path).ok().map(|dyn_img| {
+                let rgba = dyn_img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                ctx.load_texture(
+                    format!("screenshot:{}", path.display()),
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+            self.image_textures.insert(path.to_path_buf(), loaded);
+        }
+        self.image_textures
+            .get(path)
+            .and_then(|opt| opt.as_ref())
+            .map(|h| (h.id(), h.resolution_vec2()))
     }
 
     pub fn push_toast(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -233,6 +319,15 @@ impl UiState {
 
     pub fn drain_updates(&mut self) {
         self.toasts.retain(|t| t.created_at.elapsed().as_secs() < 5);
+
+        while let Ok((gen_id, entries)) = self.file_scan_rx.try_recv() {
+            if gen_id == self.file_scan_gen {
+                self.workspace_files = entries;
+            }
+        }
+        while let Ok(model_path) = self.gguf_pick_rx.try_recv() {
+            self.settings_draft.llama.model_path = model_path;
+        }
 
         while let Ok(upd) = self.update_rx.try_recv() {
             match upd {
@@ -289,13 +384,15 @@ impl UiState {
                         self.live_started_at = None;
                         self.prefill_progress = None;
                     }
-                    if let EventPayload::ToolResult(ref tr) = ev.payload
-                        && matches!(
+                    if let EventPayload::ToolResult(ref tr) = ev.payload {
+                        Arc::make_mut(&mut self.tool_results_by_id)
+                            .insert(tr.tool_call_id.clone(), tr.clone());
+                        if matches!(
                             tr.tool_name.as_str(),
                             "write_file" | "edit_file" | "apply_patch" | "shell"
-                        )
-                    {
-                        self.refresh_workspace_files();
+                        ) {
+                            self.refresh_workspace_files_debounced();
+                        }
                     }
                     self.events.push(ev);
                     if self.stick_to_bottom {
@@ -310,12 +407,32 @@ impl UiState {
                     self.workspace = session.workspace_path.clone();
                     self.workspace_path_input = self.workspace.to_string_lossy().into_owned();
                     self.active_session = Some(session);
+                    let mut tr_map = HashMap::new();
+                    for ev in &events {
+                        if let EventPayload::ToolResult(tr) = &ev.payload {
+                            tr_map.insert(tr.tool_call_id.clone(), tr.clone());
+                        }
+                    }
+                    self.tool_results_by_id = Arc::new(tr_map);
                     self.events = events;
                     self.checkpoints = checkpoints;
+                    self.diff_version = self.diff_version.wrapping_add(1);
+                    self.cached_sbs_diff = None;
                     self.live_reasoning.clear();
                     self.live_content.clear();
                     self.live_tools.clear();
+                    self.live_started_at = None;
                     self.prefill_progress = None;
+                    self.subagent_progress = None;
+                    self.pending_approvals.clear();
+                    self.expanded_thinking.clear();
+                    self.expanded_tools.clear();
+                    self.expanded_compactions.clear();
+                    self.memory_dirty = false;
+                    self.preview_screenshot = None;
+                    self.image_textures.clear();
+                    self.markdown_cache = egui_commonmark::CommonMarkCache::default();
+                    self.stick_to_bottom = true;
                     self.scroll_to_bottom_requested = true;
                     self.refresh_workspace_files();
                 }
@@ -335,6 +452,7 @@ impl UiState {
                     if !busy {
                         self.live_started_at = None;
                         self.prefill_progress = None;
+                        self.subagent_progress = None;
                     }
                 }
                 AgentUpdate::ApprovalRequired(req) => {
@@ -347,6 +465,8 @@ impl UiState {
                 }
                 AgentUpdate::DiffsUpdated(diffs) => {
                     self.diffs = diffs;
+                    self.diff_version = self.diff_version.wrapping_add(1);
+                    self.cached_sbs_diff = None;
                     if self.selected_diff_idx >= self.diffs.len() {
                         self.selected_diff_idx = 0;
                     }
@@ -379,6 +499,9 @@ impl UiState {
                 AgentUpdate::ConfigSynced(cfg) => {
                     self.config = cfg;
                 }
+                AgentUpdate::SubagentProgress(p) => {
+                    self.subagent_progress = p;
+                }
                 AgentUpdate::Toast { message, is_error } => {
                     self.push_toast(message, is_error);
                 }
@@ -386,61 +509,25 @@ impl UiState {
         }
     }
 
-    /// Scans workspace files (respecting `.gitignore`) and Git status markers.
+    /// Debounced async workspace refresh used after mutating tool bursts.
+    pub fn refresh_workspace_files_debounced(&mut self) {
+        if self.last_file_scan.elapsed() < Duration::from_millis(600) {
+            return;
+        }
+        self.refresh_workspace_files();
+    }
+
+    /// Scans workspace files (respecting `.gitignore`) and Git status markers on a background thread.
     pub fn refresh_workspace_files(&mut self) {
         self.last_file_scan = Instant::now();
-        let git_map = read_git_status_map(&self.workspace);
-        let mut entries = Vec::new();
-        let walker = ignore::WalkBuilder::new(&self.workspace)
-            .hidden(true)
-            .git_ignore(true)
-            .git_global(true)
-            .max_depth(Some(6))
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                if e.file_type().is_some_and(|ft| ft.is_dir())
-                    && let Some(name) = e.file_name().to_str()
-                {
-                    return !matches!(
-                        name,
-                        "target"
-                            | "node_modules"
-                            | ".git"
-                            | ".rust-harness"
-                            | ".venv"
-                            | "__pycache__"
-                    );
-                }
-                true
-            })
-            .build();
-
-        for entry in walker.flatten() {
-            if entry.depth() == 0 {
-                continue;
-            }
-            let path = entry.path();
-            if let Ok(rel) = path.strip_prefix(&self.workspace) {
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if rel_str.starts_with(".rust-harness/") {
-                    continue;
-                }
-                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-                let git_status = git_map.get(&rel_str).cloned();
-                entries.push(WorkspaceFileEntry {
-                    rel_path: rel_str,
-                    is_dir,
-                    git_status,
-                });
-            }
-            if entries.len() >= 1_500 {
-                break;
-            }
-        }
-        entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-        self.workspace_files = entries;
+        self.file_scan_gen = self.file_scan_gen.wrapping_add(1);
+        let gen_id = self.file_scan_gen;
+        let ws = self.workspace.clone();
+        let tx = self.file_scan_tx.clone();
+        std::thread::spawn(move || {
+            let entries = scan_workspace_files_blocking(&ws);
+            let _ = tx.send((gen_id, entries));
+        });
     }
 
     /// Expands collapsed paste tokens and sends composer text using the right lane.
@@ -536,6 +623,11 @@ impl UiState {
                 }
                 Some(())
             }
+            "/review" => {
+                let focus = (!arg.is_empty()).then(|| arg.to_owned());
+                self.send_cmd(UiCommand::RunCodeReview { focus });
+                Some(())
+            }
             "/rewind" => {
                 if let Some(cp) = self.checkpoints.first() {
                     self.send_cmd(UiCommand::Rewind {
@@ -550,6 +642,56 @@ impl UiState {
             _ => None,
         }
     }
+}
+
+fn scan_workspace_files_blocking(workspace: &Path) -> Vec<WorkspaceFileEntry> {
+    let git_map = read_git_status_map(workspace);
+    let mut entries = Vec::new();
+    let walker = ignore::WalkBuilder::new(workspace)
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(true)
+        .max_depth(Some(6))
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_some_and(|ft| ft.is_dir())
+                && let Some(name) = e.file_name().to_str()
+            {
+                return !matches!(
+                    name,
+                    "target" | "node_modules" | ".git" | ".rust-harness" | ".venv" | "__pycache__"
+                );
+            }
+            true
+        })
+        .build();
+
+    for entry in walker.flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(rel) = path.strip_prefix(workspace) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.starts_with(".rust-harness/") {
+                continue;
+            }
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            let git_status = git_map.get(&rel_str).cloned();
+            entries.push(WorkspaceFileEntry {
+                rel_path: rel_str,
+                is_dir,
+                git_status,
+            });
+        }
+        if entries.len() >= 1_500 {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    entries
 }
 
 fn read_git_status_map(workspace: &Path) -> HashMap<String, String> {
@@ -569,10 +711,11 @@ fn read_git_status_map(workspace: &Path) -> HashMap<String, String> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
-        if line.len() >= 4 {
-            let status = line[..2].trim().to_owned();
-            let path = line[3..].trim().trim_matches('"').replace('\\', "/");
-            if !status.is_empty() {
+        if let (Some(st), Some(rest)) = (line.get(..2), line.get(3..)) {
+            let status = st.trim().to_owned();
+            let raw_path = rest.split(" -> ").last().unwrap_or(rest);
+            let path = raw_path.trim().trim_matches('"').replace('\\', "/");
+            if !status.is_empty() && !path.is_empty() {
                 map.insert(path, status);
             }
         }

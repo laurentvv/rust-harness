@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader};
 
 const DEFAULT_LIMIT_LINES: usize = 400;
 const MAX_LINE_BYTES: usize = 32 * 1024;
+const MAX_FILE_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 pub struct ReadFileTool;
 
@@ -62,6 +63,18 @@ impl Tool for ReadFileTool {
                 bail!("Path is a directory, not a file: {}", resolved.display());
             }
 
+            let meta = tokio::fs::metadata(&resolved)
+                .await
+                .with_context(|| format!("failed to stat {}", resolved.display()))?;
+            if meta.len() > MAX_FILE_READ_BYTES {
+                bail!(
+                    "File '{}' is too large to read into memory ({} bytes > {} byte limit).",
+                    resolved.display(),
+                    meta.len(),
+                    MAX_FILE_READ_BYTES
+                );
+            }
+
             let bytes = tokio::fs::read(&resolved)
                 .await
                 .with_context(|| format!("failed to read {}", resolved.display()))?;
@@ -76,9 +89,9 @@ impl Tool for ReadFileTool {
                 );
             }
 
-            ctx.tracker.observe_bytes(&resolved, &bytes);
-
-            let reader = BufReader::new(bytes.as_slice());
+            // Strip UTF-8 BOM from the reader view so line 1 matches `edit_file` cleanly.
+            let text_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let reader = BufReader::new(text_bytes);
             let mut total_lines = 0usize;
             let mut selected = Vec::new();
             let mut bytes_emitted = 0usize;
@@ -100,6 +113,9 @@ impl Tool for ReadFileTool {
                     selected.push(formatted);
                 }
             }
+
+            // Record observation only after UTF-8 validation succeeded.
+            ctx.tracker.observe_bytes(&resolved, &bytes);
 
             let rel = resolved
                 .strip_prefix(&ctx.workspace)

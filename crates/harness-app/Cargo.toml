@@ -22,6 +22,7 @@ harness-core.workspace = true
 harness-llama.workspace = true
 harness-protocol.workspace = true
 harness-tools.workspace = true
+image.workspace = true
 ignore.workspace = true
 rfd.workspace = true
 serde_json.workspace = true

@@ -31,11 +31,15 @@ struct Cli {
     /// Do not automatically spawn llama-server.exe on startup.
     #[arg(long)]
     no_autostart: bool,
+    /// Use the hardware GPU for UI rendering instead of the default CPU software renderer (WARP).
+    #[arg(long)]
+    gpu: bool,
 }
 
 struct RustHarnessApp {
     state: UiState,
-    _runtime: tokio::runtime::Runtime,
+    engine_handle: Option<tokio::task::JoinHandle<()>>,
+    runtime: tokio::runtime::Runtime,
 }
 
 impl eframe::App for RustHarnessApp {
@@ -47,6 +51,8 @@ impl eframe::App for RustHarnessApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
             self.state.show_command_palette = !self.state.show_command_palette;
             self.state.palette_query.clear();
+            self.state.palette_selected_idx = 0;
+            self.state.palette_just_opened = self.state.show_command_palette;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             self.state.pick_workspace_folder_async();
@@ -61,7 +67,9 @@ impl eframe::App for RustHarnessApp {
                 self.state.show_settings_modal = false;
             } else if self.state.show_goal_modal {
                 self.state.show_goal_modal = false;
-            } else if self.state.busy {
+            } else if self.state.preview_screenshot.is_some() {
+                self.state.preview_screenshot = None;
+            } else if !egui::Popup::is_any_open(&ctx) && self.state.busy {
                 self.state.send_cmd(UiCommand::StopTurn);
             }
         }
@@ -75,7 +83,12 @@ impl eframe::App for RustHarnessApp {
 
     fn on_exit(&mut self) {
         self.state.send_cmd(UiCommand::Shutdown);
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        if let Some(handle) = self.engine_handle.take() {
+            let _ = self.runtime.block_on(tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                handle,
+            ));
+        }
     }
 }
 
@@ -92,10 +105,16 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let workspace = dunce::canonicalize(&workspace).unwrap_or(workspace);
 
-    let mut config = AppConfig::load_global().unwrap_or_default();
-    if let Ok(merged) = config.with_trusted_project_override(&workspace) {
-        config = merged;
+    let mut base_config = AppConfig::load_global().unwrap_or_default();
+    if cli.headless.is_none() {
+        // Persist recent workspace to global config BEFORE merging project-scoped overrides or CLI flags.
+        base_config.record_recent_workspace(&workspace);
+        let _ = base_config.save_global();
     }
+
+    let mut config = base_config
+        .with_trusted_project_override(&workspace)
+        .unwrap_or(base_config);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -115,10 +134,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Persist recent workspace BEFORE applying ephemeral CLI flags (`--port`, `--no-autostart`).
-    config.record_recent_workspace(&workspace);
-    let _ = config.save_global();
-
     if let Some(p) = cli.port {
         config.llama.port = p;
     }
@@ -126,11 +141,56 @@ fn main() -> Result<()> {
         config.llama.auto_start = false;
     }
 
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if !cli.gpu {
+        let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        #[cfg(windows)]
+        {
+            // Use DX12 so Windows' built-in CPU software rasterizer (Microsoft Basic Render Driver / WARP)
+            // is enumerated without touching the Vulkan driver used by llama-server.
+            setup.instance_descriptor.backends =
+                eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+        }
+        setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+            let compatible =
+                |a: &eframe::wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
+            if let Some(cpu) = adapters.iter().find(|a| {
+                a.get_info().device_type == eframe::wgpu::DeviceType::Cpu && compatible(a)
+            }) {
+                let info = cpu.get_info();
+                tracing::info!(
+                    "UI renderer using CPU software adapter: {} ({:?})",
+                    info.name,
+                    info.backend
+                );
+                return Ok(cpu.clone());
+            }
+            if let Some(igpu) = adapters.iter().find(|a| {
+                a.get_info().device_type == eframe::wgpu::DeviceType::IntegratedGpu && compatible(a)
+            }) {
+                let info = igpu.get_info();
+                tracing::info!(
+                    "UI renderer falling back to integrated GPU: {} ({:?})",
+                    info.name,
+                    info.backend
+                );
+                return Ok(igpu.clone());
+            }
+            adapters
+                .iter()
+                .find(|a| compatible(a))
+                .cloned()
+                .ok_or_else(|| "No compatible wgpu adapter found".to_owned())
+        }));
+        wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(setup);
+    }
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("rust-harness — Local AI Coding Agent (Qwen4-35B-A3B)")
             .with_inner_size([1480.0, 920.0])
             .with_min_inner_size([960.0, 620.0]),
+        wgpu_options,
         ..Default::default()
     };
 
@@ -153,7 +213,8 @@ fn main() -> Result<()> {
             let state = UiState::new(workspace, config, handle.cmd_tx, handle.update_rx);
             Ok(Box::new(RustHarnessApp {
                 state,
-                _runtime: runtime,
+                engine_handle: Some(handle.join_handle),
+                runtime,
             }))
         }),
     )

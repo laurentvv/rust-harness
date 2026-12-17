@@ -108,10 +108,15 @@ pub fn estimate_projected_context_tokens(
     microcompacted: bool,
 ) -> (usize, bool) {
     let active = active_surface_events(events);
+    let summary_seq = active
+        .first()
+        .filter(|ev| matches!(ev.payload, EventPayload::CompactionSummary { .. }))
+        .map_or(0, |ev| ev.seq);
     if !microcompacted
         && let Some((idx, exact_prompt, exact_completion)) =
             active.iter().enumerate().rev().find_map(|(i, ev)| {
-                if let EventPayload::AssistantMessage { usage, .. } = &ev.payload
+                if ev.seq > summary_seq
+                    && let EventPayload::AssistantMessage { usage, .. } = &ev.payload
                     && usage.prompt_tokens > 0
                 {
                     return Some((
@@ -195,7 +200,27 @@ pub fn find_safe_cut_index(events: &[SessionEvent], keep_recent_tokens: usize) -
         }
     }
 
-    // Never leave an orphaned ToolResult or Assistant(tool_calls) split across the cut boundary.
+    // Never leave an orphaned ToolResult or Assistant(tool_calls) split across the cut boundary,
+    // even when MetadataOnly events sit between AssistantMessage and its ToolResults.
+    let mut prefix_call_ids: BTreeSet<&str> = BTreeSet::new();
+    for ev in &events[..candidate] {
+        if let EventPayload::AssistantMessage { tool_calls, .. } = &ev.payload {
+            for tc in tool_calls {
+                prefix_call_ids.insert(tc.id.as_str());
+            }
+        }
+    }
+    let mut last_orphan_idx: Option<usize> = None;
+    for (offset, ev) in events[candidate..].iter().enumerate() {
+        if let EventPayload::ToolResult(tr) = &ev.payload
+            && prefix_call_ids.contains(tr.tool_call_id.as_str())
+        {
+            last_orphan_idx = Some(candidate + offset);
+        }
+    }
+    if let Some(last_idx) = last_orphan_idx {
+        candidate = last_idx + 1;
+    }
     while candidate < events.len()
         && matches!(events[candidate].payload, EventPayload::ToolResult(_))
     {
@@ -393,8 +418,7 @@ pub async fn run_kv_safe_compaction(
 
     let summary = extract_summary_tag(&res.content)?;
     let (read_files, modified_files) = collect_touched_files(prefix);
-    let start_seq = prefix.first().map_or(1, |e| e.seq);
-    let end_seq = prefix.last().map_or(1, |e| e.seq);
+    let (start_seq, end_seq) = prefix_seq_bounds(prefix);
 
     store.append_event(
         session_id,
@@ -432,8 +456,7 @@ pub fn run_deterministic_emergency_compaction(
     };
     let (read_files, modified_files) = collect_touched_files(prefix);
     let summary = build_deterministic_fallback_summary(prefix, &read_files, &modified_files);
-    let start_seq = prefix.first().map_or(1, |e| e.seq);
-    let end_seq = prefix.last().map_or(1, |e| e.seq);
+    let (start_seq, end_seq) = prefix_seq_bounds(prefix);
     store.append_event(
         session_id,
         SurfaceOp::Replace { start_seq, end_seq },
@@ -445,6 +468,23 @@ pub fn run_deterministic_emergency_compaction(
     )?;
     let saved_tokens = prefix.iter().map(event_heuristic_tokens).sum();
     Ok((summary, saved_tokens))
+}
+
+/// Computes `(start_seq, end_seq)` for a compaction prefix, handling prior `SurfaceOp::Replace`
+/// events whose own `seq` may be higher than retained tail events.
+fn prefix_seq_bounds(prefix: &[SessionEvent]) -> (i64, i64) {
+    let mut min_seq: Option<i64> = None;
+    let mut max_seq: Option<i64> = None;
+    for ev in prefix {
+        if let SurfaceOp::Replace { start_seq, end_seq } = ev.surface_op {
+            min_seq = Some(min_seq.map_or(start_seq, |m| m.min(start_seq)));
+            max_seq = Some(max_seq.map_or(end_seq, |m| m.max(end_seq)));
+        } else {
+            min_seq = Some(min_seq.map_or(ev.seq, |m| m.min(ev.seq)));
+            max_seq = Some(max_seq.map_or(ev.seq, |m| m.max(ev.seq)));
+        }
+    }
+    (min_seq.unwrap_or(1), max_seq.unwrap_or(1))
 }
 
 #[cfg(test)]
@@ -499,6 +539,7 @@ mod tests {
                     content: "z".repeat(400),
                     diff_preview: None,
                     spill_path: None,
+                    screenshot_path: None,
                     duration_ms: 1,
                 }),
             },
@@ -609,9 +650,63 @@ mod tests {
         assert_eq!(msgs[3].content.as_deref(), Some("recent reply"));
         assert_eq!(msgs[3].reasoning_content.as_deref(), Some("recent thought"));
 
+        // Immediately after partial compaction (seq 5), pre-compaction usage on seq 4 is stale
+        // and must NOT be trusted (otherwise auto-compact loops back-to-back).
         let bd = compute_context_breakdown(&events, 100, 0, 0, false, &ContextConfig::default());
         let (proj, is_exact) = estimate_projected_context_tokens(&events, &bd, 200, false);
-        assert!(is_exact);
-        assert_eq!(proj, 1280);
+        assert!(!is_exact);
+        assert!(proj < 1200);
+
+        // Once a post-compaction AssistantMessage arrives (seq 6 > summary seq 5), exact usage resumes.
+        let mut with_post = events.clone();
+        with_post.push(SessionEvent {
+            session_id: "s".into(),
+            seq: 6,
+            parent_seq: Some(5),
+            timestamp: now,
+            surface_op: SurfaceOp::Append,
+            payload: EventPayload::AssistantMessage {
+                reasoning: String::new(),
+                content: "post-compact reply".into(),
+                tool_calls: vec![],
+                finish_reason: FinishReason::Stop,
+                usage: TokenUsage {
+                    prompt_tokens: 400,
+                    completion_tokens: 50,
+                    ..Default::default()
+                },
+            },
+        });
+        let bd2 =
+            compute_context_breakdown(&with_post, 100, 0, 0, false, &ContextConfig::default());
+        let (proj2, is_exact2) = estimate_projected_context_tokens(&with_post, &bd2, 200, false);
+        assert!(is_exact2);
+        assert_eq!(proj2, 450);
+
+        // Second partial compaction must never resurrect the first CompactionSummary (seq 5).
+        let (s2, e2) = prefix_seq_bounds(&[with_post[4].clone(), with_post[2].clone()]);
+        assert_eq!((s2, e2), (1, 3));
+        with_post.push(SessionEvent {
+            session_id: "s".into(),
+            seq: 7,
+            parent_seq: Some(6),
+            timestamp: now,
+            surface_op: SurfaceOp::Replace {
+                start_seq: s2,
+                end_seq: e2,
+            },
+            payload: EventPayload::CompactionSummary {
+                summary: "second summary".into(),
+                read_files: vec![],
+                modified_files: vec![],
+            },
+        });
+        let active2 = active_surface_events(&with_post);
+        let summary_count = active2
+            .iter()
+            .filter(|ev| matches!(ev.payload, EventPayload::CompactionSummary { .. }))
+            .count();
+        assert_eq!(summary_count, 1);
+        assert_eq!(active2[0].seq, 7);
     }
 }

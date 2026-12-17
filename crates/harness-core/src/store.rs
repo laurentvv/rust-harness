@@ -34,6 +34,7 @@ impl EventStore {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
@@ -179,7 +180,8 @@ impl EventStore {
     ) -> Result<SessionEvent> {
         let now = Utc::now();
         let conn = self.conn.lock();
-        let max_seq: Option<i64> = conn
+        let tx = conn.unchecked_transaction()?;
+        let max_seq: Option<i64> = tx
             .query_row(
                 "SELECT MAX(seq) FROM events WHERE session_id = ?1",
                 params![session_id],
@@ -193,7 +195,7 @@ impl EventStore {
         let surface_op_json = serde_json::to_string(&surface_op)?;
         let payload_json = serde_json::to_string(&payload)?;
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO events (session_id, seq, parent_seq, timestamp, event_type, surface_op_json, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -206,13 +208,13 @@ impl EventStore {
                 payload_json
             ],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE sessions SET active_leaf_seq = ?1, updated_at = ?2 WHERE id = ?3",
             params![seq, now.to_rfc3339(), session_id],
         )?;
 
         if let EventPayload::AssistantMessage { usage, .. } = &payload {
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "INSERT INTO usage_metrics (session_id, seq, prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens, prompt_tok_s, gen_tok_s, duration_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
@@ -228,6 +230,7 @@ impl EventStore {
                 ],
             );
         }
+        tx.commit()?;
 
         Ok(SessionEvent {
             session_id: session_id.to_owned(),
@@ -295,10 +298,11 @@ impl EventStore {
     /// appends synthetic interrupted results so history stays valid on cold resume.
     pub fn recover_dangling_tool_calls(&self, session_id: &str) -> Result<usize> {
         let events = self.load_events(session_id)?;
+        let active = active_surface_events(&events);
         let mut pending: Vec<(String, String)> = Vec::new();
         let mut resolved = HashSet::new();
 
-        for ev in &events {
+        for ev in active {
             match &ev.payload {
                 EventPayload::AssistantMessage { tool_calls, .. } => {
                     for tc in tool_calls {
@@ -328,6 +332,7 @@ impl EventStore {
                         ),
                         diff_preview: None,
                         spill_path: None,
+                        screenshot_path: None,
                         duration_ms: 0,
                     }),
                 )?;
@@ -346,7 +351,8 @@ impl EventStore {
     ) -> Result<SessionInfo> {
         let source_events = self.load_events(source_session_id)?;
         let conn = self.conn.lock();
-        let (ws_path, src_title): (String, String) = conn.query_row(
+        let tx = conn.unchecked_transaction()?;
+        let (ws_path, src_title): (String, String) = tx.query_row(
             "SELECT workspace_path, title FROM sessions WHERE id = ?1",
             params![source_session_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -358,7 +364,8 @@ impl EventStore {
             .unwrap_or_else(|| format!("{src_title} (branch @{from_seq})"));
 
         let mut leaf = 0i64;
-        conn.execute(
+        let mut copied_count = 0i64;
+        tx.execute(
             "INSERT INTO sessions (id, parent_id, workspace_path, title, created_at, updated_at, active_leaf_seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
             params![
@@ -373,7 +380,8 @@ impl EventStore {
 
         for ev in source_events.into_iter().filter(|e| e.seq <= from_seq) {
             leaf = leaf.max(ev.seq);
-            conn.execute(
+            copied_count += 1;
+            tx.execute(
                 "INSERT INTO events (session_id, seq, parent_seq, timestamp, event_type, surface_op_json, payload_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
@@ -387,10 +395,19 @@ impl EventStore {
                 ],
             )?;
         }
-        conn.execute(
+        tx.execute(
+            "INSERT INTO checkpoints (session_id, turn_seq, label, file_path, existed_before, before_content, after_content, created_at)
+             SELECT ?1, turn_seq, label, file_path, existed_before, before_content, after_content, created_at
+             FROM checkpoints
+             WHERE session_id = ?2 AND turn_seq <= ?3
+             ORDER BY id ASC",
+            params![new_id, source_session_id, from_seq],
+        )?;
+        tx.execute(
             "UPDATE sessions SET active_leaf_seq = ?1 WHERE id = ?2",
             params![leaf, new_id],
         )?;
+        tx.commit()?;
 
         Ok(SessionInfo {
             id: new_id,
@@ -400,7 +417,7 @@ impl EventStore {
             created_at: now,
             updated_at: now,
             active_leaf_seq: leaf,
-            event_count: leaf,
+            event_count: copied_count,
         })
     }
 
@@ -582,18 +599,28 @@ impl EventStore {
         if matches!(mode, RewindMode::Workspace | RewindMode::Both) {
             for (path, existed_before, before_content) in &to_restore {
                 if *existed_before {
+                    let Some(content) = before_content.as_deref() else {
+                        anyhow::bail!(
+                            "Checkpoint for '{}' is missing before_content snapshot; aborting rewind to prevent data loss.",
+                            path.display()
+                        );
+                    };
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::write(path, before_content.as_deref().unwrap_or("").as_bytes())
+                    std::fs::write(path, content.as_bytes())
                         .with_context(|| format!("failed to restore {}", path.display()))?;
                 } else if path.exists() {
                     std::fs::remove_file(path)
                         .with_context(|| format!("failed to remove {}", path.display()))?;
                 }
             }
-            let conn = self.conn.lock();
-            conn.execute(
+        }
+
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        if matches!(mode, RewindMode::Workspace | RewindMode::Both) {
+            tx.execute(
                 "DELETE FROM checkpoints WHERE session_id = ?1 AND id >= ?2",
                 params![session_id, checkpoint_id],
             )?;
@@ -601,18 +628,23 @@ impl EventStore {
 
         if matches!(mode, RewindMode::Conversation | RewindMode::Both) {
             let rewind_seq = (target_turn_seq - 1).max(0);
-            let conn = self.conn.lock();
-            conn.execute(
+            tx.execute(
                 "DELETE FROM events WHERE session_id = ?1 AND seq > ?2",
                 params![session_id, rewind_seq],
             )?;
-            conn.execute(
+            tx.execute(
+                "DELETE FROM checkpoints WHERE session_id = ?1 AND turn_seq > ?2",
+                params![session_id, rewind_seq],
+            )?;
+            tx.execute(
                 "UPDATE sessions SET active_leaf_seq = ?1, updated_at = ?2 WHERE id = ?3",
                 params![rewind_seq, Utc::now().to_rfc3339(), session_id],
             )?;
+            tx.commit()?;
             return Ok(rewind_seq);
         }
 
+        tx.commit()?;
         Ok(target_turn_seq)
     }
 
@@ -786,7 +818,8 @@ pub fn active_surface_events(events: &[SessionEvent]) -> Vec<&SessionEvent> {
     let mut out = Vec::with_capacity(events.len());
     out.push(&events[rep_idx]);
     for (idx, ev) in events.iter().enumerate() {
-        if idx != rep_idx && ev.seq > end_seq {
+        if idx != rep_idx && !matches!(ev.surface_op, SurfaceOp::Replace { .. }) && ev.seq > end_seq
+        {
             out.push(ev);
         }
     }
@@ -810,13 +843,29 @@ fn strip_ansi(input: &str) -> String {
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for nc in chars.by_ref() {
-                    if ('@'..='~').contains(&nc) {
-                        break;
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
                     }
                 }
+                Some(']') => {
+                    // OSC sequence (e.g. rustc/cargo hyperlinks): terminated by BEL (\x07) or ST (\x1b\\).
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
         } else {
             out.push(c);

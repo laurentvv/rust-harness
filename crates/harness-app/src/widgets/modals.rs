@@ -20,9 +20,13 @@ pub fn show_modals_and_toasts(ui: &mut egui::Ui, state: &mut UiState) {
     if let Some((ws, fp)) = state.trust_prompt.clone() {
         show_trust_modal(&ctx, state, ws, fp);
     }
+    if let Some(shot_path) = state.preview_screenshot.clone() {
+        show_screenshot_modal(&ctx, state, shot_path);
+    }
 
-    // Floating Toasts bottom-right
+    // Floating Toasts top-right
     if !state.toasts.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
         egui::Area::new(egui::Id::unique("toast_overlay"))
             .anchor(Align2::RIGHT_TOP, [-16.0, 52.0])
             .show(&ctx, |ui| {
@@ -47,7 +51,21 @@ pub fn show_modals_and_toasts(ui: &mut egui::Ui, state: &mut UiState) {
 }
 
 fn show_command_palette(ctx: &egui::Context, state: &mut UiState) {
+    enum PaletteAction {
+        Command(UiCommand),
+        OpenFolder,
+        OpenSettings,
+        OpenGoal,
+    }
+
+    struct PaletteItem {
+        label: String,
+        action: PaletteAction,
+    }
+
     let mut open = state.show_command_palette;
+    let mut chosen: Option<PaletteAction> = None;
+
     egui::Window::new(format!(
         "{} Palette de commandes (Ctrl+K)",
         regular::COMMAND
@@ -56,71 +74,159 @@ fn show_command_palette(ctx: &egui::Context, state: &mut UiState) {
     .collapsible(false)
     .resizable(false)
     .anchor(Align2::CENTER_TOP, [0.0, 80.0])
-    .fixed_size([480.0, 340.0])
+    .fixed_size([480.0, 360.0])
     .show(ctx, |ui| {
         let te = ui.add(
             egui::TextEdit::singleline(&mut state.palette_query)
                 .hint_text("Taper une action ou un nom de session...")
                 .desired_width(ui.available_width()),
         );
-        te.request_focus();
+        if state.palette_just_opened {
+            te.request_focus();
+            state.palette_just_opened = false;
+        }
+        if te.changed() {
+            state.palette_selected_idx = 0;
+        }
         ui.separator();
 
-        let q = state.palette_query.to_lowercase();
-        let actions: Vec<(&str, UiCommand)> = vec![
-            ("Démarrer llama-server", UiCommand::LlamaStart),
-            ("Redémarrer llama-server", UiCommand::LlamaRestart),
-            ("Arrêter llama-server", UiCommand::LlamaStop),
-            ("Nouvelle session", UiCommand::NewSession),
+        let q = state.palette_query.trim().to_lowercase();
+        let mut items: Vec<PaletteItem> = Vec::new();
+
+        let builtin: Vec<(&str, PaletteAction)> = vec![
+            (
+                "Démarrer llama-server",
+                PaletteAction::Command(UiCommand::LlamaStart),
+            ),
+            (
+                "Redémarrer llama-server",
+                PaletteAction::Command(UiCommand::LlamaRestart),
+            ),
+            (
+                "Arrêter llama-server",
+                PaletteAction::Command(UiCommand::LlamaStop),
+            ),
+            (
+                "Nouvelle session",
+                PaletteAction::Command(UiCommand::NewSession),
+            ),
+            (
+                "Revue de code auto (nouvelle session isolée)",
+                PaletteAction::Command(UiCommand::RunCodeReview { focus: None }),
+            ),
             (
                 "Microcompact (masquer anciens résultats)",
-                UiCommand::MicrocompactNow,
+                PaletteAction::Command(UiCommand::MicrocompactNow),
             ),
-            ("Compacter la fenêtre (KV-safe)", UiCommand::CompactNow),
-            ("Pause / Reprendre (F6)", UiCommand::TogglePause),
-            ("Interrompre le tour actif", UiCommand::StopTurn),
+            (
+                "Compacter la fenêtre (KV-safe)",
+                PaletteAction::Command(UiCommand::CompactNow),
+            ),
+            (
+                "Pause / Reprendre (F6)",
+                PaletteAction::Command(UiCommand::TogglePause),
+            ),
+            (
+                "Interrompre le tour actif",
+                PaletteAction::Command(UiCommand::StopTurn),
+            ),
+            ("Ouvrir un répertoire… (Ctrl+O)", PaletteAction::OpenFolder),
+            (
+                "Ouvrir Configuration llama.cpp / Qwen4",
+                PaletteAction::OpenSettings,
+            ),
+            ("Lancer boucle autonome /goal...", PaletteAction::OpenGoal),
         ];
 
+        for (label, action) in builtin {
+            if q.is_empty() || label.to_lowercase().contains(&q) {
+                items.push(PaletteItem {
+                    label: label.to_owned(),
+                    action,
+                });
+            }
+        }
+
+        // Include matching sessions so the user can jump directly from Ctrl+K.
+        let active_id = state.active_session.as_ref().map(|s| s.id.as_str());
+        for sess in &state.sessions {
+            let matches_query =
+                q.is_empty() || sess.title.to_lowercase().contains(&q) || "session".contains(&q);
+            if matches_query {
+                let marker = if active_id == Some(sess.id.as_str()) {
+                    "● "
+                } else {
+                    ""
+                };
+                items.push(PaletteItem {
+                    label: format!(
+                        "{} {marker}{} ({} évts)",
+                        regular::CHAT_CIRCLE_TEXT,
+                        sess.title,
+                        sess.event_count
+                    ),
+                    action: PaletteAction::Command(UiCommand::SwitchSession {
+                        session_id: sess.id.clone(),
+                    }),
+                });
+            }
+        }
+
+        if !items.is_empty() {
+            state.palette_selected_idx = state.palette_selected_idx.min(items.len() - 1);
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                state.palette_selected_idx = (state.palette_selected_idx + 1) % items.len();
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                state.palette_selected_idx = if state.palette_selected_idx == 0 {
+                    items.len() - 1
+                } else {
+                    state.palette_selected_idx - 1
+                };
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                chosen = Some(items.swap_remove(state.palette_selected_idx).action);
+                return;
+            }
+        }
+
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (label, cmd) in actions {
-                if (q.is_empty() || label.to_lowercase().contains(&q))
-                    && ui.selectable_label(false, label).clicked()
-                {
-                    state.send_cmd(cmd);
-                    state.show_command_palette = false;
+            if items.is_empty() {
+                ui.label(
+                    RichText::new("Aucune action ou session correspondante.")
+                        .size(12.0)
+                        .color(Color32::GRAY),
+                );
+                return;
+            }
+            for (idx, item) in items.into_iter().enumerate() {
+                let selected = idx == state.palette_selected_idx;
+                let resp = ui.selectable_label(selected, item.label);
+                if selected {
+                    resp.scroll_to_me(None);
                 }
-            }
-            if (q.is_empty()
-                || "ouvrir".contains(&q)
-                || "dossier".contains(&q)
-                || "repertoire".contains(&q))
-                && ui
-                    .selectable_label(false, "Ouvrir un répertoire… (Ctrl+O)")
-                    .clicked()
-            {
-                state.pick_workspace_folder_async();
-                state.show_command_palette = false;
-            }
-            if (q.is_empty() || "configuration".contains(&q) || "llama".contains(&q))
-                && ui
-                    .selectable_label(false, "Ouvrir Configuration llama.cpp / Qwen4")
-                    .clicked()
-            {
-                state.settings_draft = state.config.clone();
-                state.show_settings_modal = true;
-                state.show_command_palette = false;
-            }
-            if (q.is_empty() || "goal".contains(&q))
-                && ui
-                    .selectable_label(false, "Lancer boucle autonome /goal...")
-                    .clicked()
-            {
-                state.show_goal_modal = true;
-                state.show_command_palette = false;
+                if resp.clicked() {
+                    chosen = Some(item.action);
+                    break;
+                }
             }
         });
     });
-    if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+
+    if let Some(action) = chosen {
+        match action {
+            PaletteAction::Command(cmd) => state.send_cmd(cmd),
+            PaletteAction::OpenFolder => state.pick_workspace_folder_async(),
+            PaletteAction::OpenSettings => {
+                state.settings_draft = state.config.clone();
+                state.show_settings_modal = true;
+            }
+            PaletteAction::OpenGoal => {
+                state.show_goal_modal = true;
+            }
+        }
+        state.show_command_palette = false;
+    } else if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.show_command_palette = false;
     }
 }
@@ -138,7 +244,7 @@ fn show_llama_settings_modal(ctx: &egui::Context, state: &mut UiState) {
     .collapsible(false)
     .resizable(true)
     .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-    .default_size([560.0, 520.0])
+    .default_size([560.0, 570.0])
     .show(ctx, |ui| {
         egui::Grid::new("llama_cfg_grid")
             .num_columns(2)
@@ -170,14 +276,35 @@ fn show_llama_settings_modal(ctx: &egui::Context, state: &mut UiState) {
                     {
                         state.settings_draft.llama.model_path = PathBuf::from(model_str);
                     }
-                    if ui.button("...").clicked()
-                        && let Some(file) = rfd::FileDialog::new()
-                            .add_filter("GGUF", &["gguf"])
-                            .pick_file()
-                    {
-                        state.settings_draft.llama.model_path = file;
+                    if ui.button("...").clicked() {
+                        state.pick_gguf_model_async();
                     }
                 });
+                ui.end_row();
+
+                ui.label("Draft GGUF (opt.) :");
+                let mut draft_str = state
+                    .settings_draft
+                    .llama
+                    .draft_model_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut draft_str)
+                            .desired_width(330.0)
+                            .hint_text("Optionnel (--model-draft speculative decoding)"),
+                    )
+                    .changed()
+                {
+                    let trimmed = draft_str.trim();
+                    state.settings_draft.llama.draft_model_path = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(trimmed))
+                    };
+                }
                 ui.end_row();
 
                 ui.label("Hôte / Port :");
@@ -306,6 +433,13 @@ fn show_llama_settings_modal(ctx: &egui::Context, state: &mut UiState) {
                         );
                     });
                 ui.end_row();
+
+                ui.label("Revue auto /goal :");
+                ui.checkbox(
+                    &mut state.settings_draft.auto_review_after_goal,
+                    "Lancer /review (session vierge) en fin de /goal",
+                );
+                ui.end_row();
             });
 
         ui.separator();
@@ -323,7 +457,10 @@ fn show_llama_settings_modal(ctx: &egui::Context, state: &mut UiState) {
     });
 
     if save_and_close || save_and_restart {
-        state.config = state.settings_draft.clone();
+        // Merge only the edited settings so concurrent updates to recent_workspaces / trusted hashes are preserved.
+        state.config.llama = state.settings_draft.llama.clone();
+        state.config.auto_review_after_goal = state.settings_draft.auto_review_after_goal;
+        state.config.sanitize();
         state.send_cmd(UiCommand::UpdateConfig(Box::new(state.config.clone())));
         if save_and_restart {
             state.send_cmd(UiCommand::LlamaRestart);
@@ -340,7 +477,7 @@ fn show_goal_modal(ctx: &egui::Context, state: &mut UiState) {
         .open(&mut open)
         .collapsible(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .fixed_size([460.0, 180.0])
+        .fixed_size([460.0, 215.0])
         .show(ctx, |ui| {
             ui.label("Décrivez l'objectif à atteindre en boucle autonome (max 20 tours, pause auto si bloqué) :");
             ui.add_space(6.0);
@@ -349,7 +486,17 @@ fn show_goal_modal(ctx: &egui::Context, state: &mut UiState) {
                     .desired_width(ui.available_width())
                     .desired_rows(3),
             );
-            ui.add_space(8.0);
+            ui.add_space(4.0);
+            if ui
+                .checkbox(
+                    &mut state.config.auto_review_after_goal,
+                    "Enchaîner avec /review (session vierge) à la fin du /goal",
+                )
+                .changed()
+            {
+                state.send_cmd(UiCommand::UpdateConfig(Box::new(state.config.clone())));
+            }
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Lancer /goal").clicked() && !state.goal_input.trim().is_empty() {
                     let obj = state.goal_input.trim().to_owned();
@@ -387,8 +534,9 @@ fn show_trust_modal(
                 workspace.display()
             ));
             ui.add_space(6.0);
+            let fp_preview: String = fingerprint.chars().take(16).collect();
             ui.label(
-                RichText::new(format!("Empreinte SHA-256 : {}...", &fingerprint[..16]))
+                RichText::new(format!("Empreinte SHA-256 : {fp_preview}..."))
                     .monospace()
                     .size(11.0)
                     .color(Color32::GRAY),
@@ -407,4 +555,59 @@ fn show_trust_modal(
                 }
             });
         });
+}
+
+fn show_screenshot_modal(ctx: &egui::Context, state: &mut UiState, path: PathBuf) {
+    let mut open = true;
+    let title = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Capture")
+        .to_owned();
+
+    egui::Window::new(format!("{} {title}", regular::IMAGE))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_size([920.0, 620.0])
+        .show(ctx, |ui| {
+            if let Some((tex_id, orig_size)) = state.get_or_load_texture(ctx, &path) {
+                let avail = ui.available_size() - egui::vec2(0.0, 34.0);
+                let scale = (avail.x / orig_size.x.max(1.0))
+                    .min(avail.y / orig_size.y.max(1.0))
+                    .clamp(0.1, 1.0);
+                let disp = egui::vec2(orig_size.x * scale, orig_size.y * scale);
+                egui::ScrollArea::both().show(ui, |ui| {
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        tex_id, disp,
+                    )));
+                });
+            } else {
+                ui.label(
+                    RichText::new(format!("Impossible de charger {}", path.display()))
+                        .color(Palette::DANGER),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(path.to_string_lossy().into_owned())
+                        .size(11.0)
+                        .color(Palette::TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Fermer").clicked() {
+                        state.preview_screenshot = None;
+                    }
+                    if ui.button("Copier le chemin").clicked() {
+                        state.copy_to_clipboard(&path.to_string_lossy());
+                    }
+                });
+            });
+        });
+
+    if !open {
+        state.preview_screenshot = None;
+    }
 }

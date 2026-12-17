@@ -197,8 +197,8 @@ pub fn build_unified_diff(
 /// 3. `LineNumberPrefixStripped` (`12: ` / `12\t` copied from `read_file`)
 /// 4. `EscapeNormalized` (`\n`, `\t`, `\"`, `\\`)
 /// 5. `UnicodeEscapeNormalized` (`\uXXXX`)
-/// 6. `LineTrimmed`
-/// 7. `IndentationFlexible` (common minimum indent stripped for >=2 lines)
+/// 6. `IndentationFlexible` (common minimum indent stripped for >=2 lines)
+/// 7. `LineTrimmed`
 /// 8. `BlockAnchor` (first & last line trimmed match + Levenshtein middle >= 0.8 for >=3 lines)
 pub fn find_cascading_match(
     content: &str,
@@ -210,15 +210,17 @@ pub fn find_cascading_match(
         return Ok((s, e, new_str.to_owned(), MatchStrategy::Exact));
     }
 
-    // 2. Quote normalized (curly quotes -> straight quotes)
-    let norm_content = normalize_quotes(content);
+    // 2. Quote normalized (curly quotes / NBSP -> straight ASCII quotes/spaces with byte-offset mapping)
+    let (norm_content, byte_map) = normalize_quotes_with_map(content);
     let norm_old = normalize_quotes(old_str);
-    if norm_content.len() == content.len()
-        && let Some((s, e)) = find_unique_substring(&norm_content, &norm_old)?
+    if norm_content != content
+        && let Some((ns, ne)) = find_unique_substring(&norm_content, &norm_old)?
     {
-        let matched_slice = &content[s..e];
+        let orig_s = byte_map[ns];
+        let orig_e = byte_map[ne];
+        let matched_slice = &content[orig_s..orig_e];
         let adjusted_new = preserve_quote_style(matched_slice, new_str);
-        return Ok((s, e, adjusted_new, MatchStrategy::QuoteNormalized));
+        return Ok((orig_s, orig_e, adjusted_new, MatchStrategy::QuoteNormalized));
     }
 
     // 3. Strip line-number prefixes copied from `read_file` (`  42: code` or `42\tcode`)
@@ -295,6 +297,27 @@ fn find_unique_substring(haystack: &str, needle: &str) -> Result<Option<(usize, 
         bail!("old_string matched multiple locations; include more surrounding context lines");
     }
     Ok(Some((first_idx, first_idx + matched.len())))
+}
+
+fn normalize_quotes_with_map(s: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(s.len());
+    let mut map = Vec::with_capacity(s.len() + 1);
+    for (orig_idx, c) in s.char_indices() {
+        let mapped = match c {
+            '\u{201C}' | '\u{201D}' => '"',
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{00A0}' => ' ',
+            other => other,
+        };
+        let mut buf = [0u8; 4];
+        let encoded = mapped.encode_utf8(&mut buf);
+        for _ in encoded.as_bytes() {
+            map.push(orig_idx);
+        }
+        out.push_str(encoded);
+    }
+    map.push(s.len());
+    (out, map)
 }
 
 fn normalize_quotes(s: &str) -> String {
@@ -379,7 +402,10 @@ fn unescape_basic(s: &str) -> String {
                 }
                 Some('r') => {
                     chars.next();
-                    out.push('\r');
+                    // Normalize `\r\n` to `\n` so CRLF encoding never produces `\r\r\n`.
+                    if chars.peek().copied() == Some('\\') {
+                        // Let subsequent `\n` emit `\n`; drop standalone `\r`.
+                    }
                 }
                 Some('"') => {
                     chars.next();
@@ -465,6 +491,9 @@ fn match_indentation_flexible(
     let old_norm = strip_common_indent(old_lines);
     let mut found: Option<(usize, usize, String)> = None;
     for start in 0..=content_lines.len() - n {
+        if content_lines[start].trim() != old_lines[0].trim() {
+            continue;
+        }
         let slice = &content_lines[start..start + n];
         let slice_norm = strip_common_indent(slice);
         if slice_norm == old_norm {
@@ -473,16 +502,11 @@ fn match_indentation_flexible(
             }
             let base_indent = slice
                 .iter()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| leading_ws(l).to_owned())
-                .unwrap_or_default();
-            let old_base_indent = old_lines
-                .iter()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| leading_ws(l).to_owned())
-                .unwrap_or_default();
-            // Only reindent relative to file's base indent if indentation actually differed.
-            let _ = old_base_indent;
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| leading_ws(l))
+                .min_by_key(|ws| ws.len())
+                .unwrap_or("")
+                .to_owned();
             found = Some((start, start + n, base_indent));
         }
     }
@@ -586,6 +610,17 @@ mod tests {
         let text = std::str::from_utf8(&applied.updated_bytes[3..]).unwrap();
         assert!(text.contains("let x = 2;\r\n"));
         assert_eq!(applied.strategies, vec![MatchStrategy::Exact]);
+    }
+
+    #[test]
+    fn quote_normalized_matches_curly_quotes() {
+        let content = "let msg = \u{201C}hello\u{201D};\n";
+        let (s, e, repl, strat) =
+            find_cascading_match(content, "let msg = \"hello\";", "let msg = \"world\";")
+                .expect("should match curly quotes");
+        assert_eq!(strat, MatchStrategy::QuoteNormalized);
+        assert_eq!(&content[s..e], "let msg = \u{201C}hello\u{201D};");
+        assert_eq!(repl, "let msg = \u{201C}world\u{201D};");
     }
 
     #[test]

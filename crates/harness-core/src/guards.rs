@@ -21,13 +21,19 @@ const MAX_IDENTICAL_TOOL_CALLS: usize = 5;
 /// Once a buffer reaches 4,000 bytes, every 256 bytes it runs zlib deflate (level 6) on the
 /// trailing 4,000 bytes; if `compressed / raw < 0.08` or >= 5 identical tool calls appear,
 /// it aborts generation immediately so the caller can retry without wasting local GPU minutes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RepetitionLoopGuard {
     reasoning_buf: String,
     reasoning_next_check: usize,
     content_buf: String,
     content_next_check: usize,
     tool_bufs: HashMap<usize, (String, String, usize)>,
+}
+
+impl Default for RepetitionLoopGuard {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RepetitionLoopGuard {
@@ -99,8 +105,9 @@ impl RepetitionLoopGuard {
                 if self.tool_bufs.len() >= MAX_IDENTICAL_TOOL_CALLS {
                     let mut counts: HashMap<(&str, &str), usize> = HashMap::new();
                     for (name, args, _) in self.tool_bufs.values() {
-                        if !args.is_empty() && args.ends_with('}') {
-                            let c = counts.entry((name.as_str(), args.as_str())).or_default();
+                        let trimmed = args.trim_end();
+                        if !trimmed.is_empty() && trimmed.ends_with('}') {
+                            let c = counts.entry((name.as_str(), trimmed)).or_default();
                             *c += 1;
                             if *c >= MAX_IDENTICAL_TOOL_CALLS {
                                 return StreamAction::Abort {
@@ -171,6 +178,15 @@ impl AutoRetryPatterns {
                             ),
                         };
                     }
+                }
+                // Keep a bounded rolling tail so regex matching stays O(1) per streamed token.
+                const MAX_TAIL_BYTES: usize = 256;
+                if self.accumulated.len() > MAX_TAIL_BYTES {
+                    let keep_from = floor_char_boundary(
+                        &self.accumulated,
+                        self.accumulated.len() - MAX_TAIL_BYTES,
+                    );
+                    self.accumulated.drain(..keep_from);
                 }
             }
             _ => {}
@@ -244,19 +260,70 @@ impl MidStreamPreflight {
     }
 }
 
-/// Extracts `"path":"..."` from partial JSON as soon as the closing unescaped quote arrives.
+/// Extracts top-level `"path":"..."` from partial JSON as soon as the closing unescaped quote arrives.
+/// Tracks brace/bracket depth and string state so nested `"path"` text inside `old_string`/`content`
+/// never triggers a false positive.
 #[must_use]
 pub fn extract_top_level_path_arg(partial_json: &str) -> Option<String> {
-    let key_idx = partial_json.find("\"path\"")?;
-    let after_key = &partial_json[key_idx + 6..];
-    let colon_idx = after_key.find(':')?;
-    let after_colon = after_key[colon_idx + 1..].trim_start();
-    if !after_colon.starts_with('"') {
-        return None;
+    let mut chars = partial_json.chars().peekable();
+    let mut depth = 0usize;
+    let mut expecting_key_or_end = false;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => {
+                depth += 1;
+                if depth == 1 {
+                    expecting_key_or_end = true;
+                }
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                expecting_key_or_end = false;
+            }
+            '[' => {
+                depth += 1;
+            }
+            ']' => {
+                depth = depth.saturating_sub(1);
+            }
+            ',' => {
+                if depth == 1 {
+                    expecting_key_or_end = true;
+                }
+            }
+            '"' => {
+                let s = parse_json_string_body(&mut chars)?;
+                if depth == 1 && expecting_key_or_end {
+                    expecting_key_or_end = false;
+                    // Skip whitespace and expect ':'
+                    while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+                        chars.next();
+                    }
+                    if chars.peek() == Some(&':') {
+                        chars.next();
+                        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+                            chars.next();
+                        }
+                        if s == "path" {
+                            if chars.next() == Some('"') {
+                                return parse_json_string_body(&mut chars);
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
+    None
+}
+
+fn parse_json_string_body(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
     let mut escaped = false;
     let mut value = String::new();
-    for ch in after_colon[1..].chars() {
+    for ch in chars.by_ref() {
         if escaped {
             match ch {
                 'n' => value.push('\n'),
@@ -330,10 +397,11 @@ impl ResultAnomalyDetector {
         None
     }
 
-    /// Resets consecutive counters on human interjection.
+    /// Resets consecutive and recent-result counters on human interjection.
     pub fn reset_on_user_input(&mut self) {
         self.consecutive_sig = None;
         self.consecutive_count = 0;
+        self.recent_result_sigs.clear();
     }
 }
 
@@ -372,6 +440,15 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn preflight_ignores_nested_path_inside_string_value() {
+        let partial = r#"{"old_string": "let \"path\": \"fake.rs\"", "path": "real.rs""#;
+        assert_eq!(
+            extract_top_level_path_arg(partial).as_deref(),
+            Some("real.rs")
+        );
+    }
 
     #[test]
     fn zlib_guard_catches_degenerate_repetition_loop() {

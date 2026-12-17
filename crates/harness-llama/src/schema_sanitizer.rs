@@ -19,13 +19,31 @@ fn sanitize_node(value: &Value) -> Value {
                     continue;
                 }
                 if k == "const" {
-                    out.insert("enum".to_owned(), Value::Array(vec![v.clone()]));
+                    out.insert("enum".to_owned(), Value::Array(vec![sanitize_node(v)]));
                     continue;
                 }
-                if k == "items" && matches!(v, Value::Object(m) if m.is_empty()) {
-                    let mut fallback = Map::new();
-                    fallback.insert("type".to_owned(), Value::String("string".to_owned()));
-                    out.insert(k.clone(), Value::Object(fallback));
+                if k == "properties"
+                    && let Value::Object(props_map) = v
+                {
+                    let mut clean_props = Map::new();
+                    for (prop_name, prop_schema) in props_map {
+                        if prop_schema.is_null() {
+                            continue;
+                        }
+                        clean_props.insert(prop_name.clone(), sanitize_node(prop_schema));
+                    }
+                    out.insert(k.clone(), Value::Object(clean_props));
+                    continue;
+                }
+                if k == "items" {
+                    let sanitized = sanitize_node(v);
+                    if matches!(&sanitized, Value::Object(m) if m.is_empty()) {
+                        let mut fallback = Map::new();
+                        fallback.insert("type".to_owned(), Value::String("string".to_owned()));
+                        out.insert(k.clone(), Value::Object(fallback));
+                    } else {
+                        out.insert(k.clone(), sanitized);
+                    }
                     continue;
                 }
                 out.insert(k.clone(), sanitize_node(v));
@@ -69,5 +87,22 @@ mod tests {
         assert_eq!(clean["properties"]["mode"]["enum"], json!(["fast"]));
         assert!(clean["properties"]["meta"]["properties"].is_object());
         assert!(clean["properties"].get("nullable").is_none());
+
+        // User-defined property names matching JSON Schema keywords must not be stripped/rewritten.
+        let with_kw_props = json!({
+            "type": "object",
+            "properties": {
+                "const": { "type": "string" },
+                "additionalProperties": { "type": "boolean" },
+                "arr": { "type": "array", "items": { "additionalProperties": false } }
+            }
+        });
+        let clean_kw = sanitize_schema(&with_kw_props);
+        assert_eq!(clean_kw["properties"]["const"]["type"], "string");
+        assert_eq!(
+            clean_kw["properties"]["additionalProperties"]["type"],
+            "boolean"
+        );
+        assert_eq!(clean_kw["properties"]["arr"]["items"]["type"], "string");
     }
 }

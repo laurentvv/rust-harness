@@ -1,8 +1,12 @@
 use crate::tools::{BoxFuture, Tool, ToolContext, ToolOutput};
-use anyhow::{Context, Result};
+use crate::tracker::resolve_workspace_path;
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
+
+const GIT_TIMEOUT_SECS: u64 = 30;
 
 pub struct GitStatusTool;
 pub struct GitDiffTool;
@@ -33,8 +37,15 @@ impl Tool for GitStatusTool {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
-            let output = run_git(&ctx.workspace, &["status", "-sb"]).await?;
-            Ok(ToolOutput::ok(output))
+            let (ok, output) = run_git(&ctx.workspace, &["status", "-sb"]).await?;
+            let spill = ctx.spill.apply("git_status", &output)?;
+            let mut out = if ok {
+                ToolOutput::ok(spill.inline_text)
+            } else {
+                ToolOutput::err(spill.inline_text)
+            };
+            out.spill_path = spill.spill_path;
+            Ok(out)
         })
     }
 }
@@ -69,47 +80,70 @@ impl Tool for GitDiffTool {
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
-            let path = args.get("path").and_then(Value::as_str);
-            let mut git_args = vec!["diff"];
+            let validated_rel: Option<String> = match args.get("path").and_then(Value::as_str) {
+                Some(p) if !p.trim().is_empty() => {
+                    let resolved = resolve_workspace_path(&ctx.workspace, p)?;
+                    let ws_canon = dunce::canonicalize(&ctx.workspace)
+                        .unwrap_or_else(|_| ctx.workspace.clone());
+                    let rel = resolved
+                        .strip_prefix(&ws_canon)
+                        .unwrap_or(&resolved)
+                        .to_string_lossy()
+                        .into_owned();
+                    Some(rel)
+                }
+                _ => None,
+            };
+            let mut git_args = vec!["diff", "--no-ext-diff", "--no-textconv"];
             if staged {
                 git_args.push("--cached");
             }
-            if let Some(p) = path {
+            if let Some(ref p) = validated_rel {
                 git_args.push("--");
-                git_args.push(p);
+                git_args.push(p.as_str());
             }
-            let diff = run_git(&ctx.workspace, &git_args).await?;
-            let text = if diff.trim().is_empty() {
+            let (ok, diff) = run_git(&ctx.workspace, &git_args).await?;
+            let text = if ok && diff.trim().is_empty() {
                 "(no diff)".to_owned()
             } else {
                 diff
             };
             let spill = ctx.spill.apply("git_diff", &text)?;
-            let mut out = ToolOutput::ok(spill.inline_text);
+            let mut out = if ok {
+                ToolOutput::ok(spill.inline_text)
+            } else {
+                ToolOutput::err(spill.inline_text)
+            };
             out.spill_path = spill.spill_path;
             Ok(out)
         })
     }
 }
 
-async fn run_git(workspace: &std::path::Path, args: &[&str]) -> Result<String> {
+async fn run_git(workspace: &std::path::Path, args: &[&str]) -> Result<(bool, String)> {
     let mut cmd = Command::new("git");
-    cmd.args(args)
+    cmd.args(["-c", "core.fsmonitor=false"])
+        .args(args)
         .current_dir(workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd.output().await.context("failed to run git")?;
+    let out = match tokio::time::timeout(Duration::from_secs(GIT_TIMEOUT_SECS), cmd.output()).await
+    {
+        Ok(res) => res.context("failed to run git")?,
+        Err(_) => bail!("git command timed out after {GIT_TIMEOUT_SECS}s"),
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.success() {
-        Ok(stdout.into_owned())
+        Ok((true, stdout.into_owned()))
     } else {
-        Ok(format!("{stdout}\n{stderr}").trim().to_owned())
+        Ok((false, format!("{stdout}\n{stderr}").trim().to_owned()))
     }
 }

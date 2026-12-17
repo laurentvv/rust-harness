@@ -5,7 +5,7 @@ use crate::compaction::{
 use crate::guards::{
     AutoRetryPatterns, MidStreamPreflight, RepetitionLoopGuard, ResultAnomalyDetector,
 };
-use crate::hooks::{AgentHook, BuiltinHooks, HookDecision};
+use crate::hooks::{AgentHook, HookDecision, build_hooks};
 use crate::memory::MemoryStore;
 use crate::prompt::{PromptAssembly, SectionTracker, assemble_system_prompt, estimate_tokens};
 use crate::store::{EventStore, render_tool_result_content};
@@ -66,19 +66,14 @@ impl PauseGate {
         now
     }
 
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
     fn set_paused(&self, p: bool) {
         self.paused.store(p, Ordering::SeqCst);
         if !p {
             self.notify.notify_waiters();
-        }
-    }
-
-    async fn wait_if_paused(&self, cancel: &CancellationToken) {
-        while self.paused.load(Ordering::SeqCst) {
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = self.notify.notified() => {}
-            }
         }
     }
 }
@@ -142,6 +137,7 @@ impl MetadataSink for UiMetadataSink {
 pub struct AgentHandle {
     pub cmd_tx: mpsc::UnboundedSender<UiCommand>,
     pub update_rx: mpsc::UnboundedReceiver<AgentUpdate>,
+    pub join_handle: tokio::task::JoinHandle<()>,
 }
 
 /// Core agent engine owning the workspace, EventStore, `llama-server`, tools, and loop.
@@ -174,6 +170,8 @@ pub struct AgentEngine {
     llama_log_tx: mpsc::UnboundedSender<String>,
     active_cancel: Option<CancellationToken>,
     goal_state: Option<(String, u32, u32, u32)>, // (objective, round, max_rounds, stalled_turns)
+    subagent_depth: u8,
+    subagent_read_only: bool,
 }
 
 impl AgentEngine {
@@ -198,13 +196,14 @@ impl AgentEngine {
         });
 
         let mut engine = Self::new(workspace, config, raw_ui_tx)?;
-        tokio::spawn(async move {
+        let join_handle = tokio::spawn(async move {
             engine.run(cmd_rx).await;
         });
 
         Ok(AgentHandle {
             cmd_tx,
             update_rx: ui_rx,
+            join_handle,
         })
     }
 
@@ -255,6 +254,7 @@ impl AgentEngine {
             ..Default::default()
         };
 
+        let hooks = build_hooks(&workspace, &config.external_hooks);
         Ok(Self {
             workspace,
             config,
@@ -269,7 +269,7 @@ impl AgentEngine {
             pause_gate: Arc::new(PauseGate::new()),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             session_allowed_tools: HashSet::new(),
-            hooks: vec![Box::new(BuiltinHooks)],
+            hooks,
             anomaly_detector: ResultAnomalyDetector::default(),
             section_tracker,
             prompt_assembly,
@@ -284,6 +284,8 @@ impl AgentEngine {
             llama_log_tx,
             active_cancel: None,
             goal_state: None,
+            subagent_depth: 0,
+            subagent_read_only: false,
         })
     }
 
@@ -599,23 +601,39 @@ impl AgentEngine {
                 }
             }
             UiCommand::NewSession => {
-                if let Ok(s) = self
+                match self
                     .store
                     .create_session(&self.workspace, "Nouvelle session", None)
                 {
-                    *self.session_id.lock() = s.id;
-                    self.tracker.clear();
-                    self.microcompacted = false;
-                    self.session_allowed_tools.clear();
-                    self.emit_full_session_state();
+                    Ok(s) => {
+                        *self.session_id.lock() = s.id;
+                        self.reset_session_runtime_state();
+                        self.emit_full_session_state();
+                    }
+                    Err(e) => {
+                        let _ = self.ui_tx.send(AgentUpdate::Toast {
+                            message: format!("Erreur création session: {e}"),
+                            is_error: true,
+                        });
+                    }
                 }
             }
             UiCommand::SwitchSession { session_id } => {
+                let exists = self
+                    .store
+                    .list_sessions(&self.workspace)
+                    .map(|list| list.iter().any(|s| s.id == session_id))
+                    .unwrap_or(false);
+                if !exists {
+                    let _ = self.ui_tx.send(AgentUpdate::Toast {
+                        message: format!("Session introuvable : {session_id}"),
+                        is_error: true,
+                    });
+                    return;
+                }
                 *self.session_id.lock() = session_id.clone();
                 let _ = self.store.recover_dangling_tool_calls(&session_id);
-                self.tracker.clear();
-                self.microcompacted = false;
-                self.session_allowed_tools.clear();
+                self.reset_session_runtime_state();
                 self.emit_full_session_state();
             }
             UiCommand::ForkSession { from_seq, title } => {
@@ -623,7 +641,7 @@ impl AgentEngine {
                 match self.store.fork_session(&sid, from_seq, title.as_deref()) {
                     Ok(forked) => {
                         *self.session_id.lock() = forked.id;
-                        self.tracker.clear();
+                        self.reset_session_runtime_state();
                         self.emit_full_session_state();
                     }
                     Err(e) => {
@@ -642,13 +660,24 @@ impl AgentEngine {
                         .list_sessions(&self.workspace)
                         .unwrap_or_default();
                     let next = if let Some(first) = list.first() {
-                        first.clone()
+                        Ok(first.clone())
                     } else {
                         self.store
                             .create_session(&self.workspace, "Session principale", None)
-                            .expect("create fallback session")
                     };
-                    *self.session_id.lock() = next.id;
+                    match next {
+                        Ok(s) => {
+                            *self.session_id.lock() = s.id;
+                            self.reset_session_runtime_state();
+                        }
+                        Err(e) => {
+                            let _ = self.ui_tx.send(AgentUpdate::Toast {
+                                message: format!("Erreur création session de secours: {e}"),
+                                is_error: true,
+                            });
+                            return;
+                        }
+                    }
                 }
                 self.emit_full_session_state();
             }
@@ -725,6 +754,7 @@ impl AgentEngine {
                 let _ = self.config.save_global();
                 if let Ok(merged) = self.config.with_trusted_project_override(&workspace) {
                     self.config = merged;
+                    self.hooks = build_hooks(&self.workspace, &self.config.external_hooks);
                     let _ = self
                         .ui_tx
                         .send(AgentUpdate::ConfigSynced(self.config.clone()));
@@ -768,6 +798,9 @@ impl AgentEngine {
                     );
                 }
             }
+            UiCommand::RunCodeReview { focus } => {
+                self.run_code_review_session(focus, cmd_rx).await;
+            }
             UiCommand::KillBackgroundJob { job_id } => {
                 self.bg_jobs.kill(&job_id);
                 let _ = self
@@ -808,15 +841,31 @@ impl AgentEngine {
                             self.consecutive_compact_failures = 0;
                             self.config.record_recent_workspace(&new_ws);
                             let _ = self.config.save_global();
+                            // Clear prior workspace's external hooks and re-apply only if the new workspace is trusted.
+                            self.config.external_hooks.clear();
+                            if let Ok(merged) = self.config.with_trusted_project_override(&new_ws) {
+                                self.config = merged;
+                            }
+                            self.hooks = build_hooks(&new_ws, &self.config.external_hooks);
                             let sessions = self.store.list_sessions(&new_ws).unwrap_or_default();
                             let sess = if let Some(first) = sessions.first() {
-                                first.clone()
+                                Ok(first.clone())
                             } else {
                                 self.store
                                     .create_session(&new_ws, "Session principale", None)
-                                    .expect("create session")
+                            };
+                            let sess = match sess {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    let _ = self.ui_tx.send(AgentUpdate::Toast {
+                                        message: format!("Erreur création session: {e}"),
+                                        is_error: true,
+                                    });
+                                    return;
+                                }
                             };
                             *self.session_id.lock() = sess.id;
+                            self.reset_session_runtime_state();
                             self.prompt_assembly = assemble_system_prompt(
                                 &new_ws,
                                 &self.config.llama.display_model_name(),
@@ -851,6 +900,59 @@ impl AgentEngine {
                 }
             }
             UiCommand::Shutdown => {}
+        }
+    }
+
+    async fn run_code_review_session(
+        &mut self,
+        focus: Option<String>,
+        cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
+    ) {
+        let parent_sid = self.current_session_id();
+        let title = format!("Revue auto ({})", chrono::Local::now().format("%H:%M"));
+        match self
+            .store
+            .create_session(&self.workspace, &title, Some(&parent_sid))
+        {
+            Ok(s) => {
+                *self.session_id.lock() = s.id;
+                self.reset_session_runtime_state();
+                self.emit_full_session_state();
+                let _ = self.ui_tx.send(AgentUpdate::Toast {
+                    message: format!("Session de revue isolée ouverte : {title} (mémoire vierge)"),
+                    is_error: false,
+                });
+                let focus_line = focus
+                    .as_deref()
+                    .filter(|f| !f.trim().is_empty())
+                    .map(|f| format!("\nPriorité demandée : {f}"))
+                    .unwrap_or_default();
+                let prompt = format!(
+                    "Mode Revue de Code Automatique (session isolée à mémoire vierge).{focus_line}\n\
+                     1. Inspecte l'état du projet avec `git_status`, `git_diff` et `glob` / `read_file` sur les fichiers récents.\n\
+                     2. Audite rigoureusement : bugs, cas limites, sécurité, gestion d'erreurs, qualité et tests.\n\
+                     3. Lance les vérifications rapides applicables (ex. `cargo test` et `cargo clippy --all-targets -- -D warnings` si projet Rust).\n\
+                     4. Produis un rapport concis et actionnable classé par sévérité (Critique / Haute / Moyenne / OK), avec `fichier:ligne`."
+                );
+                if let Err(e) = self.run_single_turn(&prompt, cmd_rx).await {
+                    let sid = self.current_session_id();
+                    self.append_and_emit(
+                        &sid,
+                        SurfaceOp::Append,
+                        EventPayload::SystemNote {
+                            text: format!("Erreur pendant la revue auto: {e}"),
+                            is_error: true,
+                        },
+                    );
+                }
+                self.emit_busy_status(false);
+            }
+            Err(e) => {
+                let _ = self.ui_tx.send(AgentUpdate::Toast {
+                    message: format!("Erreur création session de revue: {e}"),
+                    is_error: true,
+                });
+            }
         }
     }
 
@@ -945,6 +1047,7 @@ impl AgentEngine {
                     } else {
                         "Boucle /goal terminée (nombre max de tours atteint)."
                     };
+                    let finished_objective = objective.clone();
                     self.append_and_emit(
                         &sid,
                         SurfaceOp::MetadataOnly,
@@ -956,6 +1059,13 @@ impl AgentEngine {
                             note: note.to_owned(),
                         },
                     );
+                    if self.config.auto_review_after_goal {
+                        self.run_code_review_session(
+                            Some(format!("Revue auto fin de /goal : {finished_objective}")),
+                            cmd_rx,
+                        )
+                        .await;
+                    }
                 } else {
                     let sid = self.current_session_id();
                     self.append_and_emit(
@@ -1041,13 +1151,27 @@ impl AgentEngine {
         let tools = self.registry.definitions();
         let mut any_tool_called = false;
         let mut length_continuations = 0u32;
+        let mut preflight_aborts = 0u32;
+        let mut truncated_tool_calls = 0u32;
+        let mut step_count = 0u32;
+        const MAX_STEPS_PER_TURN: u32 = 64;
 
         loop {
             if cancel.is_cancelled() {
                 break;
             }
-            self.pause_gate.wait_if_paused(&cancel).await;
+            self.wait_if_paused_with_cmds(&cancel, cmd_rx).await;
             if cancel.is_cancelled() {
+                break;
+            }
+            step_count += 1;
+            if step_count > MAX_STEPS_PER_TURN {
+                let _ = self.ui_tx.send(AgentUpdate::Toast {
+                    message: format!(
+                        "Tour interrompu après {MAX_STEPS_PER_TURN} étapes (garde-fou anti-boucle)."
+                    ),
+                    is_error: true,
+                });
                 break;
             }
 
@@ -1230,12 +1354,13 @@ impl AgentEngine {
                     MidStreamPreflight::new(self.workspace.clone(), Arc::clone(&self.tracker));
                 let ui_tx_stream = self.ui_tx.clone();
                 let step_cancel = cancel.child_token();
+                let props_snapshot = self.last_metrics.props.clone();
 
-                let stream_res = client
-                    .stream_chat(
+                let stream_res = {
+                    let stream_fut = client.stream_chat(
                         &call_messages,
                         &tools,
-                        self.last_metrics.props.as_ref(),
+                        props_snapshot.as_ref(),
                         &opts,
                         step_cancel,
                         |delta| {
@@ -1254,8 +1379,24 @@ impl AgentEngine {
                             let _ = ui_tx_stream.send(AgentUpdate::Stream(delta.clone()));
                             StreamAction::Continue
                         },
-                    )
-                    .await;
+                    );
+                    tokio::pin!(stream_fut);
+                    loop {
+                        tokio::select! {
+                            res = &mut stream_fut => break res,
+                            maybe_cmd = cmd_rx.recv() => {
+                                match maybe_cmd {
+                                    Some(UiCommand::Shutdown) | None => {
+                                        self.cancel_active_turn();
+                                    }
+                                    Some(cmd) => {
+                                        self.handle_non_blocking_control(cmd);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
 
                 let res = match stream_res {
                     Ok(r) => r,
@@ -1320,6 +1461,25 @@ impl AgentEngine {
                         );
                         continue;
                     }
+                    Err(e) if is_malformed_tool_json_error(&e) && guard_retries < 3 => {
+                        guard_retries += 1;
+                        retry_seed = Some(100 + u64::from(guard_retries));
+                        self.append_and_emit(
+                            &sid,
+                            SurfaceOp::MetadataOnly,
+                            EventPayload::GuardTriggered {
+                                guard: "malformed_tool_json_retry".to_owned(),
+                                detail: format!(
+                                    "JSON d'outil invalide rejeté par llama-server; nouvel essai ({guard_retries}/3)"
+                                ),
+                            },
+                        );
+                        extra_nudge = Some(
+                            "<system-reminder>Your previous tool call failed because its JSON arguments were malformed or truncated. Re-issue the tool call with valid JSON (emit one focused tool call at a time if arguments are large).</system-reminder>"
+                                .to_owned(),
+                        );
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 };
 
@@ -1339,9 +1499,7 @@ impl AgentEngine {
                 }
 
                 // Repetition or auto-pattern abort -> record guard event & retry cleanly.
-                if res.finish_reason == FinishReason::RepetitionAborted && guard_retries < 2 {
-                    guard_retries += 1;
-                    retry_seed = Some(100 + u64::from(guard_retries));
+                if res.finish_reason == FinishReason::RepetitionAborted {
                     if let Some((guard_name, reason)) = &res.abort_guard {
                         self.append_and_emit(
                             &sid,
@@ -1352,10 +1510,17 @@ impl AgentEngine {
                             },
                         );
                     }
-                    extra_nudge = Some(
-                        "<system-reminder>Your previous generation entered a repetition or formatting loop and was aborted. Respond concisely without repeating.</system-reminder>".to_owned()
+                    if guard_retries < 2 {
+                        guard_retries += 1;
+                        retry_seed = Some(100 + u64::from(guard_retries));
+                        extra_nudge = Some(
+                            "<system-reminder>Your previous generation entered a repetition or formatting loop and was aborted. Respond concisely without repeating.</system-reminder>".to_owned()
+                        );
+                        continue;
+                    }
+                    anyhow::bail!(
+                        "Génération interrompue après 3 boucles de répétition consécutives."
                     );
-                    continue;
                 }
 
                 // Empty reply healer (`a0lite`).
@@ -1379,7 +1544,7 @@ impl AgentEngine {
             }
 
             let Some(res) = step_result else {
-                break;
+                anyhow::bail!("Échec de génération après plusieurs tentatives.");
             };
 
             if res.finish_reason == FinishReason::Cancelled {
@@ -1430,8 +1595,15 @@ impl AgentEngine {
                             content: render_tool_result_content(false, reason),
                             diff_preview: None,
                             spill_path: None,
+                            screenshot_path: None,
                             duration_ms: 0,
                         }),
+                    );
+                }
+                preflight_aborts += 1;
+                if preflight_aborts >= 4 {
+                    anyhow::bail!(
+                        "Arrêt après 4 tentatives d'édition sans lecture préalable (`read_file`)."
                     );
                 }
                 continue;
@@ -1466,8 +1638,15 @@ impl AgentEngine {
                             ),
                             diff_preview: None,
                             spill_path: None,
+                            screenshot_path: None,
                             duration_ms: 0,
                         }),
+                    );
+                }
+                truncated_tool_calls += 1;
+                if truncated_tool_calls >= 4 {
+                    anyhow::bail!(
+                        "Arrêt après 4 appels d'outil tronqués (`finish_reason == length`)."
                     );
                 }
                 continue;
@@ -1553,7 +1732,31 @@ impl AgentEngine {
                 continue;
             };
 
-            let read_only = tool.is_read_only(&tc.arguments);
+            if tc.name == "delegate_task" && self.subagent_depth > 0 {
+                prepared.push(PreparedCall::ImmediateError {
+                    tc: tc.clone(),
+                    message: "Recursive `delegate_task` is disabled inside a subagent session; complete your assigned subtask directly.".to_owned(),
+                });
+                continue;
+            }
+
+            let read_only = tool.is_read_only(&tc.arguments)
+                || (tc.name == "delegate_task"
+                    && tc
+                        .arguments
+                        .get("read_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false));
+            if self.subagent_read_only && !read_only {
+                prepared.push(PreparedCall::ImmediateError {
+                    tc: tc.clone(),
+                    message: format!(
+                        "Blocked in read-only subagent session: `{}` is mutating.",
+                        tc.name
+                    ),
+                });
+                continue;
+            }
             if !read_only && matches!(self.config.approval_mode, ApprovalMode::Plan) {
                 prepared.push(PreparedCall::ImmediateError {
                     tc: tc.clone(),
@@ -1624,8 +1827,20 @@ impl AgentEngine {
                     tc,
                     read_only: false,
                 } => {
-                    let out = self.run_single_tool(tc, &ctx).await;
-                    results[i] = Some(out);
+                    if cancel.is_cancelled() {
+                        results[i] = Some((
+                            tc.clone(),
+                            ToolOutput::err("Tool execution cancelled by user."),
+                            0,
+                        ));
+                    } else if tc.name == "delegate_task" {
+                        let started = std::time::Instant::now();
+                        let out = self.run_delegated_subagent(tc, cancel, cmd_rx).await;
+                        results[i] = Some((tc.clone(), out, started.elapsed().as_millis() as u64));
+                    } else {
+                        let out = self.run_single_tool(tc, &ctx).await;
+                        results[i] = Some(out);
+                    }
                     i += 1;
                 }
                 PreparedCall::Ready {
@@ -1646,11 +1861,12 @@ impl AgentEngine {
                     let mut handles = Vec::new();
                     for (slot_idx, item) in prepared.iter().enumerate().take(i).skip(start) {
                         if let PreparedCall::Ready { tc, .. } = item {
+                            let tc_fallback = tc.clone();
                             let tc_c = tc.clone();
                             let reg = Arc::clone(&self.registry);
                             let ctx_c = ctx.clone();
                             let sem_c = Arc::clone(&sem);
-                            handles.push(tokio::spawn(async move {
+                            let h = tokio::spawn(async move {
                                 let _permit = sem_c.acquire().await.expect("semaphore");
                                 let started = std::time::Instant::now();
                                 let out = match reg.get(&tc_c.name) {
@@ -1665,12 +1881,22 @@ impl AgentEngine {
                                     }
                                 };
                                 (slot_idx, tc_c, out, started.elapsed().as_millis() as u64)
-                            }));
+                            });
+                            handles.push((slot_idx, tc_fallback, h));
                         }
                     }
-                    for h in handles {
-                        if let Ok((slot_idx, tc_c, out, ms)) = h.await {
-                            results[slot_idx] = Some((tc_c, out, ms));
+                    for (slot_idx, tc_fallback, h) in handles {
+                        match h.await {
+                            Ok((idx, tc_c, out, ms)) => {
+                                results[idx] = Some((tc_c, out, ms));
+                            }
+                            Err(e) => {
+                                results[slot_idx] = Some((
+                                    tc_fallback,
+                                    ToolOutput::err(format!("Tool task panicked: {e}")),
+                                    0,
+                                ));
+                            }
                         }
                     }
                 }
@@ -1701,6 +1927,7 @@ impl AgentEngine {
                     content: rendered,
                     diff_preview: out.diff_preview,
                     spill_path: out.spill_path,
+                    screenshot_path: out.screenshot_path,
                     duration_ms: ms,
                 }),
             );
@@ -1715,6 +1942,397 @@ impl AgentEngine {
                     hidden: true,
                 },
             );
+        }
+    }
+
+    /// Executes a `delegate_task` call inside an isolated child SQLite session (`parent_id = current`),
+    /// returning only a compact structured synthesis to the orchestrator (one-way filter).
+    async fn run_delegated_subagent(
+        &mut self,
+        tc: &ToolCallRecord,
+        cancel: &CancellationToken,
+        cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
+    ) -> ToolOutput {
+        let Some(title) = tc
+            .arguments
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return ToolOutput::err("delegate_task missing required parameter `title`.");
+        };
+        let Some(instructions) = tc
+            .arguments
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return ToolOutput::err("delegate_task missing required parameter `instructions`.");
+        };
+        let files: Vec<String> = tc
+            .arguments
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let read_only = tc
+            .arguments
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let verify_command = tc
+            .arguments
+            .get("verify_command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let max_steps = tc
+            .arguments
+            .get("max_steps")
+            .and_then(Value::as_u64)
+            .map_or(10u32, |v| (v as u32).clamp(1, 20));
+        let subagent_effort = match tc.arguments.get("effort").and_then(Value::as_str) {
+            Some("high") => harness_protocol::ReasoningEffort::High,
+            Some("medium") => harness_protocol::ReasoningEffort::Medium,
+            Some("off") => harness_protocol::ReasoningEffort::Off,
+            _ => {
+                if self.config.llama.reasoning_effort == harness_protocol::ReasoningEffort::Off {
+                    harness_protocol::ReasoningEffort::Off
+                } else {
+                    harness_protocol::ReasoningEffort::Low
+                }
+            }
+        };
+
+        let parent_sid = self.current_session_id();
+        let session_title = format!("[Tâche] {title}");
+        let child_session =
+            match self
+                .store
+                .create_session(&self.workspace, &session_title, Some(&parent_sid))
+            {
+                Ok(s) => s,
+                Err(e) => return ToolOutput::err(format!("Failed to create child session: {e}")),
+            };
+        let child_sid = child_session.id.clone();
+
+        if let Ok(list) = self.store.list_sessions(&self.workspace) {
+            let _ = self.ui_tx.send(AgentUpdate::SessionsList(list));
+        }
+        let _ = self.ui_tx.send(AgentUpdate::Toast {
+            message: format!("Sous-agent démarré : {title} (session vierge)"),
+            is_error: false,
+        });
+
+        let mut prompt = format!("Subagent Task: {title}\n\nInstructions:\n{instructions}\n");
+        if !files.is_empty() {
+            prompt.push_str(&format!("\nOwned / relevant files: {}\n", files.join(", ")));
+            // Pre-load small existing files directly into the subagent brief (recording them in FileTracker
+            // so CAS read-before-edit stays satisfied) — eliminates a full read_file LLM round-trip while
+            // keeping the Node 0 system/tool KV-cache prefix 100% intact.
+            let mut preload_budget = 4_000usize;
+            let mut preloaded = String::new();
+            for rel in &files {
+                if preload_budget == 0 {
+                    break;
+                }
+                if let Ok(resolved) =
+                    harness_tools::tracker::resolve_workspace_path(&self.workspace, rel)
+                    && resolved.is_file()
+                    && let Ok(bytes) = tokio::fs::read(&resolved).await
+                    && bytes.len() <= preload_budget
+                    && !bytes.contains(&0)
+                    && let Ok(text) = std::str::from_utf8(&bytes)
+                {
+                    let line_count = text.lines().count();
+                    if line_count <= 120 {
+                        self.tracker.observe_bytes(&resolved, &bytes);
+                        preload_budget = preload_budget.saturating_sub(bytes.len());
+                        preloaded.push_str(&format!("\n--- {rel} ({line_count} lines) ---\n"));
+                        for (idx, line) in text.lines().enumerate() {
+                            preloaded.push_str(&format!("{:>4} | {line}\n", idx + 1));
+                        }
+                    }
+                }
+            }
+            if !preloaded.is_empty() {
+                prompt.push_str(
+                    "\nPre-loaded file contents (already read in FileTracker; no need to call `read_file` again):\n",
+                );
+                prompt.push_str(&preloaded);
+            }
+        }
+        if read_only {
+            prompt.push_str(
+                "\nConstraint: READ-ONLY mode. Do not modify any files; only inspect and report findings.\n",
+            );
+        }
+        if let Some(cmd) = &verify_command {
+            prompt.push_str(&format!(
+                "\nVerification required: run `{cmd}` via `shell` before concluding.\n"
+            ));
+        }
+        prompt.push_str(
+            "\nExecute concisely: `write_file` and `edit_file` auto-format `.rs` files with `rustfmt` and report the exact formatted `total lines` — verify EVERY constraint from the instructions (including any line-count limit; filter `f64::is_finite()` on parsed floats), run the required verification once, fix failures directly, and conclude IMMEDIATELY once it passes (no extra ad-hoc shell smoke tests, no leftover temp files). Return ONLY a concise 3-line structured summary (status, modified files + exact line counts, verification output). Do not call `delegate_task`.",
+        );
+
+        let _ = self.store.append_event(
+            &child_sid,
+            SurfaceOp::Append,
+            EventPayload::UserMessage {
+                text: prompt,
+                hidden: false,
+            },
+        );
+
+        let prev_depth = self.subagent_depth;
+        let prev_ro = self.subagent_read_only;
+        self.subagent_depth = prev_depth.saturating_add(1);
+        self.subagent_read_only = read_only;
+
+        let base_url = self.config.llama.base_url();
+        let client = LlamaClient::new(self.llama.http().clone(), base_url);
+        let tools = self.registry.definitions();
+        let mut final_summary = String::new();
+        let mut steps_used = 0u32;
+        let mut failed_reason: Option<String> = None;
+        let mut child_anomaly = ResultAnomalyDetector::default();
+
+        for step in 1..=max_steps {
+            if cancel.is_cancelled() {
+                failed_reason = Some("Interrupted by user".to_owned());
+                break;
+            }
+            steps_used = step;
+            let _ = self.ui_tx.send(AgentUpdate::SubagentProgress(Some(format!(
+                "Sous-agent [{title}] · étape {step}/{max_steps} · génération..."
+            ))));
+
+            let events = self.store.load_events(&child_sid).unwrap_or_default();
+            let call_messages = EventStore::derive_messages(
+                &events,
+                &self.prompt_assembly.system_prompt,
+                None,
+                Some(self.config.context.prune_old_reasoning_turns),
+            );
+            let opts = ChatRequestOptions {
+                model_name: self.config.llama.display_model_name(),
+                reasoning_effort: subagent_effort,
+                max_tokens: self.config.llama.max_output_tokens.min(4_096),
+                temperature: self.config.llama.temperature,
+                top_p: self.config.llama.top_p,
+                top_k: self.config.llama.top_k,
+                min_p: self.config.llama.min_p,
+                seed: None,
+                tool_call_mode: self.config.llama.tool_call_mode,
+            };
+            let props_snapshot = self.last_metrics.props.clone();
+            let step_cancel = cancel.child_token();
+            let mut rep_guard = RepetitionLoopGuard::new();
+            let mut pat_guard = AutoRetryPatterns::default();
+            let mut preflight =
+                MidStreamPreflight::new(self.workspace.clone(), Arc::clone(&self.tracker));
+
+            let stream_res = {
+                let stream_fut = client.stream_chat(
+                    &call_messages,
+                    &tools,
+                    props_snapshot.as_ref(),
+                    &opts,
+                    step_cancel,
+                    |delta| {
+                        if let StreamAction::Abort { reason, guard } = rep_guard.observe(delta) {
+                            return StreamAction::Abort { reason, guard };
+                        }
+                        if let StreamAction::Abort { reason, guard } = pat_guard.observe(delta) {
+                            return StreamAction::Abort { reason, guard };
+                        }
+                        preflight.observe(delta)
+                    },
+                );
+                tokio::pin!(stream_fut);
+                loop {
+                    tokio::select! {
+                        res = &mut stream_fut => break res,
+                        maybe_cmd = cmd_rx.recv() => {
+                            match maybe_cmd {
+                                Some(UiCommand::Shutdown) | None => {
+                                    self.cancel_active_turn();
+                                }
+                                Some(cmd) => self.handle_non_blocking_control(cmd),
+                            }
+                        }
+                    }
+                }
+            };
+
+            let res = match stream_res {
+                Ok(r) => r,
+                Err(e) if is_malformed_tool_json_error(&e) => {
+                    let _ = self.store.append_event(
+                        &child_sid,
+                        SurfaceOp::Append,
+                        EventPayload::UserMessage {
+                            text: "<system-reminder>Your previous tool call failed because its JSON arguments were malformed or truncated. Re-issue the tool call with valid JSON.</system-reminder>".to_owned(),
+                            hidden: true,
+                        },
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    failed_reason = Some(format!("Subagent LLM error: {e}"));
+                    break;
+                }
+            };
+            if res.finish_reason == FinishReason::Cancelled {
+                failed_reason = Some("Interrupted by user".to_owned());
+                break;
+            }
+            if res.finish_reason == FinishReason::RepetitionAborted {
+                let _ = self.store.append_event(
+                    &child_sid,
+                    SurfaceOp::Append,
+                    EventPayload::UserMessage {
+                        text: "<system-reminder>Your previous step hit a repetition/format loop and was aborted. Reply concisely with a direct fix or summary.</system-reminder>".to_owned(),
+                        hidden: true,
+                    },
+                );
+                continue;
+            }
+
+            let tool_records: Vec<ToolCallRecord> =
+                res.tool_calls.iter().map(chat_call_to_record).collect();
+            let _ = self.store.append_event(
+                &child_sid,
+                SurfaceOp::Append,
+                EventPayload::AssistantMessage {
+                    reasoning: res.reasoning,
+                    content: res.content.clone(),
+                    tool_calls: tool_records.clone(),
+                    finish_reason: res.finish_reason,
+                    usage: res.usage,
+                },
+            );
+
+            if tool_records.is_empty() {
+                final_summary = res.content;
+                break;
+            }
+
+            // Execute child tools sequentially, updating live UI progress & anomaly guard.
+            let ctx = self.tool_context();
+            let mut child_anomalies = Vec::new();
+            for child_tc in &tool_records {
+                let _ = self.ui_tx.send(AgentUpdate::SubagentProgress(Some(format!(
+                    "Sous-agent [{title}] · étape {step}/{max_steps} · {}",
+                    child_tc.name
+                ))));
+                let Some(tool) = self.registry.get(&child_tc.name).cloned() else {
+                    let _ = self.store.append_event(
+                        &child_sid,
+                        SurfaceOp::Append,
+                        EventPayload::ToolResult(ToolResultRecord {
+                            tool_call_id: child_tc.id.clone(),
+                            tool_name: child_tc.name.clone(),
+                            ok: false,
+                            content: render_tool_result_content(
+                                false,
+                                &format!("Unknown tool `{}`", child_tc.name),
+                            ),
+                            diff_preview: None,
+                            spill_path: None,
+                            screenshot_path: None,
+                            duration_ms: 0,
+                        }),
+                    );
+                    continue;
+                };
+                let is_ro = tool.is_read_only(&child_tc.arguments);
+                let out = if child_tc.name == "delegate_task" {
+                    ToolOutput::err("Recursive `delegate_task` is disabled inside a subagent.")
+                } else if read_only && !is_ro {
+                    ToolOutput::err(format!(
+                        "Blocked in read-only subagent: `{}` is mutating.",
+                        child_tc.name
+                    ))
+                } else if res.finish_reason == FinishReason::PreflightAborted
+                    && let Some((_, ref reason)) = res.abort_guard
+                {
+                    ToolOutput::err(reason.clone())
+                } else {
+                    let (_, o, _) = self.run_single_tool(child_tc, &ctx).await;
+                    o
+                };
+                let rendered = render_tool_result_content(out.ok, &out.content);
+                if let Some(nudge) =
+                    child_anomaly.record(&child_tc.name, &child_tc.arguments, &rendered)
+                {
+                    child_anomalies.push(nudge);
+                }
+                let _ = self.store.append_event(
+                    &child_sid,
+                    SurfaceOp::Append,
+                    EventPayload::ToolResult(ToolResultRecord {
+                        tool_call_id: child_tc.id.clone(),
+                        tool_name: child_tc.name.clone(),
+                        ok: out.ok,
+                        content: rendered,
+                        diff_preview: out.diff_preview,
+                        spill_path: out.spill_path,
+                        screenshot_path: out.screenshot_path,
+                        duration_ms: 0,
+                    }),
+                );
+            }
+            for nudge in child_anomalies {
+                let _ = self.store.append_event(
+                    &child_sid,
+                    SurfaceOp::Append,
+                    EventPayload::UserMessage {
+                        text: nudge,
+                        hidden: true,
+                    },
+                );
+            }
+            if let Ok(list) = self.store.list_sessions(&self.workspace) {
+                let _ = self.ui_tx.send(AgentUpdate::SessionsList(list));
+            }
+        }
+
+        let _ = self.ui_tx.send(AgentUpdate::SubagentProgress(None));
+        self.subagent_depth = prev_depth;
+        self.subagent_read_only = prev_ro;
+
+        if let Ok(list) = self.store.list_sessions(&self.workspace) {
+            let _ = self.ui_tx.send(AgentUpdate::SessionsList(list));
+        }
+        if let Ok(diffs) = self.store.session_diffs(&parent_sid, &self.workspace) {
+            let _ = self.ui_tx.send(AgentUpdate::DiffsUpdated(diffs));
+        }
+
+        if let Some(err) = failed_reason {
+            ToolOutput::err(format!(
+                "[Subagent FAILED] {title} (session: {child_sid}, steps: {steps_used}/{max_steps})\nReason: {err}"
+            ))
+        } else {
+            let body = if final_summary.trim().is_empty() {
+                "(Subagent reached max_steps without a final text summary; inspect child session for details.)".to_owned()
+            } else {
+                final_summary
+            };
+            ToolOutput::ok(format!(
+                "[Subagent OK] {title} (session: {child_sid}, steps: {steps_used}/{max_steps})\n\n{body}"
+            ))
         }
     }
 
@@ -1807,6 +2425,40 @@ impl AgentEngine {
             },
         );
         decision
+    }
+
+    fn reset_session_runtime_state(&mut self) {
+        self.tracker.clear();
+        self.microcompacted = false;
+        self.session_allowed_tools.clear();
+        self.compaction_count = 0;
+        self.last_compaction_saved_tokens = 0;
+        self.consecutive_compact_failures = 0;
+        self.anomaly_detector.reset_on_user_input();
+        self.goal_state = None;
+    }
+
+    async fn wait_if_paused_with_cmds(
+        &mut self,
+        cancel: &CancellationToken,
+        cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
+    ) {
+        while self.pause_gate.is_paused() && !cancel.is_cancelled() {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                maybe_cmd = cmd_rx.recv() => {
+                    match maybe_cmd {
+                        Some(UiCommand::Shutdown) | None => {
+                            self.cancel_active_turn();
+                            break;
+                        }
+                        Some(cmd) => {
+                            self.handle_non_blocking_control(cmd);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn drain_control_commands(&mut self, cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>) {
@@ -1935,6 +2587,12 @@ fn is_context_length_error(err: &anyhow::Error) -> bool {
         || s.contains("maximum context length")
 }
 
+fn is_malformed_tool_json_error(err: &anyhow::Error) -> bool {
+    let s = err.to_string().to_lowercase();
+    s.contains("failed to parse tool call arguments as json")
+        || s.contains("json.exception.parse_error")
+}
+
 fn chat_call_to_record(tc: &ChatToolCall) -> ToolCallRecord {
     let arguments = serde_json::from_str::<Value>(&tc.arguments)
         .unwrap_or_else(|_| json!({ "_raw": tc.arguments }));
@@ -1965,7 +2623,8 @@ pub async fn run_headless_prompt(
     mut config: AppConfig,
     prompt: String,
 ) -> Result<String> {
-    config.approval_mode = ApprovalMode::AutoEdits;
+    // Headless execution has no interactive approval UI; auto-approve workspace operations.
+    config.approval_mode = ApprovalMode::Yolo;
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
     let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
@@ -2390,5 +3049,16 @@ mod tests {
         )));
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn detects_malformed_tool_json_http_500() {
+        let err = anyhow::anyhow!(
+            "HTTP 500 Internal Server Error from llama-server: {{\"error\":{{\"code\":500,\"message\":\"Failed to parse tool call arguments as JSON: [json.exception.parse_error.101] parse error\"}}}}"
+        );
+        assert!(is_malformed_tool_json_error(&err));
+        assert!(!is_malformed_tool_json_error(&anyhow::anyhow!(
+            "connection refused"
+        )));
     }
 }

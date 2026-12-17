@@ -30,9 +30,10 @@ pub fn format_tooltext_instructions(tools: &[ChatToolDef]) -> String {
 #[must_use]
 pub fn parse_text_tool_calls(text: &str) -> (String, Vec<ChatToolCall>) {
     let mut calls = Vec::new();
+    let mut strip_spans: Vec<(usize, usize)> = Vec::new();
     let mut idx = 0usize;
     for caps in TOOL_CALL_RE.captures_iter(text) {
-        let Some(json_match) = caps.get(1) else {
+        let (Some(full_match), Some(json_match)) = (caps.get(0), caps.get(1)) else {
             continue;
         };
         if let Ok(val) = serde_json::from_str::<Value>(json_match.as_str()) {
@@ -44,21 +45,28 @@ pub fn parse_text_tool_calls(text: &str) -> (String, Vec<ChatToolCall>) {
             if name.is_empty() {
                 continue;
             }
-            let arguments = val
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-            let raw_args = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
+            let raw_args = match val.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
+                None => "{}".to_owned(),
+            };
             calls.push(ChatToolCall {
                 id: format!("text_call_{idx}"),
                 name,
                 arguments: raw_args,
             });
+            strip_spans.push((full_match.start(), full_match.end()));
             idx += 1;
         }
     }
-    let cleaned = TOOL_CALL_RE.replace_all(text, "").trim().to_owned();
-    (cleaned, calls)
+    let mut cleaned = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (s, e) in strip_spans {
+        cleaned.push_str(&text[cursor..s]);
+        cursor = e;
+    }
+    cleaned.push_str(&text[cursor..]);
+    (cleaned.trim().to_owned(), calls)
 }
 
 /// Streaming prefix holdback buffer (adapted from `a0lite/extensions/tooltext.py`).
@@ -126,7 +134,10 @@ impl StreamingTagHoldback {
 fn trailing_prefix_len(haystack: &str, needle: &str) -> usize {
     let max_len = haystack.len().min(needle.len().saturating_sub(1));
     for len in (1..=max_len).rev() {
-        if haystack.is_char_boundary(haystack.len() - len) && haystack.ends_with(&needle[..len]) {
+        if needle.is_char_boundary(len)
+            && haystack.is_char_boundary(haystack.len() - len)
+            && haystack.ends_with(&needle[..len])
+        {
             return len;
         }
     }

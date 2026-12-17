@@ -309,7 +309,11 @@ impl LlamaClient {
                 break;
             };
             let bytes = chunk_res.context("SSE stream read error")?;
+            const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
             line_buf.extend_from_slice(&bytes);
+            if line_buf.len() > MAX_SSE_LINE_BYTES {
+                bail!("SSE line buffer exceeded {MAX_SSE_LINE_BYTES} bytes without newline");
+            }
 
             while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
                 let mut line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
@@ -335,6 +339,10 @@ impl LlamaClient {
                 let Ok(val) = serde_json::from_str::<Value>(payload) else {
                     continue;
                 };
+
+                if let Some(err) = val.get("error") {
+                    bail!("SSE error from llama-server: {err}");
+                }
 
                 if let Some(u) = val.get("usage") {
                     apply_usage_json(u, &mut usage);
@@ -391,9 +399,11 @@ impl LlamaClient {
                         }
 
                         if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                            for tc in tcs {
-                                let index =
-                                    tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            for (pos, tc) in tcs.iter().enumerate() {
+                                let index = tc
+                                    .get("index")
+                                    .and_then(Value::as_u64)
+                                    .map_or(pos, |v| v as usize);
                                 let entry = tool_acc.entry(index).or_insert_with(|| {
                                     (format!("call_{index}"), String::new(), String::new())
                                 });
@@ -407,10 +417,10 @@ impl LlamaClient {
                                     let newly_named = if let Some(name) =
                                         fn_obj.get("name").and_then(Value::as_str)
                                         && !name.is_empty()
-                                        && entry.1.is_empty()
                                     {
-                                        entry.1 = name.to_owned();
-                                        true
+                                        let was_empty = entry.1.is_empty();
+                                        entry.1.push_str(name);
+                                        was_empty
                                     } else {
                                         false
                                     };
@@ -422,8 +432,14 @@ impl LlamaClient {
                                                 name: entry.1.clone(),
                                             })
                                     {
+                                        finish_reason = if guard == "repetition_loop"
+                                            || guard.starts_with("auto_pattern:")
+                                        {
+                                            FinishReason::RepetitionAborted
+                                        } else {
+                                            FinishReason::PreflightAborted
+                                        };
                                         abort_guard = Some((guard, reason));
-                                        finish_reason = FinishReason::PreflightAborted;
                                         break 'outer;
                                     }
                                     if let Some(args) =
@@ -437,8 +453,14 @@ impl LlamaClient {
                                                 chunk: args.to_owned(),
                                             })
                                         {
+                                            finish_reason = if guard == "repetition_loop"
+                                                || guard.starts_with("auto_pattern:")
+                                            {
+                                                FinishReason::RepetitionAborted
+                                            } else {
+                                                FinishReason::PreflightAborted
+                                            };
                                             abort_guard = Some((guard, reason));
-                                            finish_reason = FinishReason::PreflightAborted;
                                             break 'outer;
                                         }
                                     }
@@ -450,7 +472,27 @@ impl LlamaClient {
             }
         }
 
-        if text_fallback {
+        // Drain any final SSE frame sent without a trailing newline on normal EOF.
+        if !line_buf.is_empty() && abort_guard.is_none() && finish_reason != FinishReason::Cancelled
+        {
+            let line = String::from_utf8_lossy(&line_buf);
+            let trimmed = line.trim();
+            if let Some(data) = trimmed.strip_prefix("data:") {
+                let payload = data.trim();
+                if payload != "[DONE]"
+                    && let Ok(val) = serde_json::from_str::<Value>(payload)
+                {
+                    if let Some(u) = val.get("usage") {
+                        apply_usage_json(u, &mut usage);
+                    }
+                    if let Some(t) = val.get("timings") {
+                        apply_timings_json(t, &mut usage);
+                    }
+                }
+            }
+        }
+
+        if text_fallback && abort_guard.is_none() && finish_reason != FinishReason::Cancelled {
             let tail = holdback.finish();
             if !tail.is_empty() {
                 visible_content.push_str(&tail);
@@ -517,6 +559,9 @@ fn resolve_reasoning_effort(effort: ReasoningEffort, props: Option<&LlamaProps>)
     let Some(p) = props else {
         return Some(desired.to_owned());
     };
+    if !p.supports_enable_thinking && p.reasoning_effort_levels.is_empty() {
+        return None;
+    }
     if p.reasoning_effort_levels.is_empty() {
         return Some(desired.to_owned());
     }

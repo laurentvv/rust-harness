@@ -2,12 +2,16 @@ use anyhow::{Context, Result};
 use harness_protocol::{LlamaMetrics, LlamaProps};
 use reqwest::Client;
 use serde_json::Value;
+use std::time::Duration;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Queries `GET /props` on `llama-server` and extracts Qwen4 thinking capabilities.
 pub async fn fetch_props(http: &Client, base_url: &str) -> Result<LlamaProps> {
     let url = format!("{base_url}/props");
     let resp = http
         .get(&url)
+        .timeout(PROBE_TIMEOUT)
         .send()
         .await
         .with_context(|| format!("GET {url} failed"))?;
@@ -23,11 +27,12 @@ pub async fn fetch_props(http: &Client, base_url: &str) -> Result<LlamaProps> {
 /// Extracts a clean display name from `model_alias` or full `.gguf` file paths.
 fn clean_model_alias(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
-    let no_ext = if base.len() > 5 && base[base.len() - 5..].eq_ignore_ascii_case(".gguf") {
-        &base[..base.len() - 5]
-    } else {
-        base
-    };
+    let no_ext =
+        if base.len() > 5 && base.as_bytes()[base.len() - 5..].eq_ignore_ascii_case(b".gguf") {
+            &base[..base.len() - 5]
+        } else {
+            base
+        };
     let cleaned = if let Some((prefix, total)) = no_ext.rsplit_once("-of-")
         && !total.is_empty()
         && total.bytes().all(|b| b.is_ascii_digit())
@@ -52,7 +57,12 @@ pub fn parse_props_json(val: &Value) -> LlamaProps {
     let raw_alias = val
         .get("model_alias")
         .and_then(Value::as_str)
-        .or_else(|| val.get("model_path").and_then(Value::as_str))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            val.get("model_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or("Qwen4-35B-A3B");
     let model_alias = clean_model_alias(raw_alias);
 
@@ -106,7 +116,12 @@ pub fn parse_props_json(val: &Value) -> LlamaProps {
 
 /// Polls `/slots` and `/metrics` (if enabled) and updates telemetry fields.
 pub async fn poll_runtime_metrics(http: &Client, base_url: &str, metrics: &mut LlamaMetrics) {
-    if let Ok(resp) = http.get(format!("{base_url}/slots")).send().await
+    if let Ok(resp) = http
+        .get(format!("{base_url}/slots"))
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+        && resp.status().is_success()
         && let Ok(val) = resp.json::<Value>().await
     {
         let (active_slots, ctx) = parse_slots_json(&val);
@@ -116,14 +131,19 @@ pub async fn poll_runtime_metrics(http: &Client, base_url: &str, metrics: &mut L
         }
     }
 
-    if let Ok(resp) = http.get(format!("{base_url}/metrics")).send().await
+    if let Ok(resp) = http
+        .get(format!("{base_url}/metrics"))
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+        && resp.status().is_success()
         && let Ok(text) = resp.text().await
     {
         let (prompt_tps, gen_tps) = parse_prometheus_metrics(&text);
-        if prompt_tps > 0.0 {
+        if prompt_tps.is_finite() && prompt_tps > 0.0 {
             metrics.prompt_tok_s = prompt_tps;
         }
-        if gen_tps > 0.0 {
+        if gen_tps.is_finite() && gen_tps > 0.0 {
             metrics.gen_tok_s = gen_tps;
         }
     }
@@ -220,6 +240,15 @@ mod tests {
         assert_eq!(
             parse_props_json(&json!({ "model_alias": "" })).model_alias,
             "Qwen4-35B-A3B"
+        );
+        // Empty model_alias must fall back to model_path, and multi-byte UTF-8 must not panic.
+        assert_eq!(
+            parse_props_json(&json!({ "model_alias": "", "model_path": "ééé.gguf" })).model_alias,
+            "ééé"
+        );
+        assert_eq!(
+            parse_props_json(&json!({ "model_alias": "ééé" })).model_alias,
+            "ééé"
         );
     }
 }

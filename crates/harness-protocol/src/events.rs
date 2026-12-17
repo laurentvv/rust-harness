@@ -60,6 +60,9 @@ pub struct ToolResultRecord {
     pub diff_preview: Option<String>,
     /// Optional path to full spilled output on disk.
     pub spill_path: Option<PathBuf>,
+    /// Optional path to a captured PNG screenshot rendered inline in the chat timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<PathBuf>,
     pub duration_ms: u64,
 }
 

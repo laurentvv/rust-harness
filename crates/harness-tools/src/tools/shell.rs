@@ -50,6 +50,8 @@ impl BackgroundJobManager {
             if let Some(tx) = entry.cancel_tx.take() {
                 let _ = tx.send(());
             }
+            // Drop the Win32 Job Object immediately to terminate grandchildren as well.
+            entry._job = None;
             entry.info.running = false;
             return true;
         }
@@ -104,26 +106,46 @@ impl BackgroundJobManager {
                     }
                 };
 
-            if let Some(out) = stdout {
+            let out_task = stdout.map(|out| {
                 let j = Arc::clone(&jobs_ref);
                 let i = id_clone.clone();
                 tokio::spawn(async move {
-                    let mut lines = BufReader::new(out).lines();
-                    while let Ok(Some(l)) = lines.next_line().await {
-                        append_line(&j, &i, l);
+                    let mut reader = BufReader::new(out);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        match reader.read_until(b'\n', &mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let line = String::from_utf8_lossy(&buf)
+                                    .trim_end_matches(['\r', '\n'])
+                                    .to_owned();
+                                append_line(&j, &i, line);
+                            }
+                        }
                     }
-                });
-            }
-            if let Some(err) = stderr {
+                })
+            });
+            let err_task = stderr.map(|err| {
                 let j = Arc::clone(&jobs_ref);
                 let i = id_clone.clone();
                 tokio::spawn(async move {
-                    let mut lines = BufReader::new(err).lines();
-                    while let Ok(Some(l)) = lines.next_line().await {
-                        append_line(&j, &i, format!("[stderr] {l}"));
+                    let mut reader = BufReader::new(err);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        match reader.read_until(b'\n', &mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let line = String::from_utf8_lossy(&buf)
+                                    .trim_end_matches(['\r', '\n'])
+                                    .to_owned();
+                                append_line(&j, &i, format!("[stderr] {line}"));
+                            }
+                        }
                     }
-                });
-            }
+                })
+            });
 
             let exit_code = tokio::select! {
                 _ = &mut cancel_rx => {
@@ -136,11 +158,19 @@ impl BackgroundJobManager {
                 }
             };
 
+            if let Some(h) = out_task {
+                let _ = h.await;
+            }
+            if let Some(h) = err_task {
+                let _ = h.await;
+            }
+
             let mut guard = jobs_ref.lock();
             if let Some(e) = guard.get_mut(&id_clone) {
                 e.info.running = false;
                 e.info.exit_code = exit_code;
                 e.cancel_tx = None;
+                e._job = None;
             }
         });
 
@@ -156,7 +186,7 @@ impl Tool for ShellTool {
     }
 
     fn description(&self) -> &'static str {
-        "Execute a Windows PowerShell command inside the workspace (env secrets scrubbed, Job Object protected)."
+        "Execute a Windows PowerShell 5.1 command inside the workspace (stdout and stderr are captured separately — never append `2>&1`; chain with `;` instead of `&&`/`||`; env secrets scrubbed, Job Object protected)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -246,6 +276,11 @@ impl Tool for ShellTool {
                             combined.push('\n');
                         }
                     }
+                    if exit_code != 0 && stderr.contains("NativeCommandError") {
+                        combined.push_str(
+                            "[Hint: PowerShell 5.1 treats native stderr redirected with `2>&1` as NativeCommandError; omit `2>&1` — stdout and stderr are already captured separately.]\n",
+                        );
+                    }
                     let spill = ctx.spill.apply("shell", &combined)?;
                     let mut out = if exit_code == 0 {
                         ToolOutput::ok(spill.inline_text)
@@ -262,8 +297,9 @@ impl Tool for ShellTool {
 
 /// Builds a PowerShell command with scrubbed secret environment variables (from `deepseek-harness`).
 fn build_powershell_command(command: &str, workspace: &std::path::Path) -> Command {
+    let wrapped = format!("$ErrorActionPreference = 'Continue'; {command}");
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", command])
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped])
         .current_dir(workspace)
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -275,6 +311,15 @@ fn build_powershell_command(command: &str, workspace: &std::path::Path) -> Comma
             || upper.contains("SECRET")
             || upper.contains("TOKEN")
             || upper.contains("PASSWORD")
+            || upper.contains("PASSWD")
+            || upper.contains("CREDENTIAL")
+            || upper.contains("AUTH")
+            || upper.contains("PRIVATE")
+            || upper.contains("BEARER")
+            || upper.contains("COOKIE")
+            || upper.contains("DATABASE_URL")
+            || upper.contains("CONNECTION_STRING")
+            || upper.contains("DSN")
         {
             cmd.env_remove(&key);
         }
