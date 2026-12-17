@@ -3,16 +3,27 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 
+/// Opening tag of the harness text protocol. Deliberately NOT one of the tags `llama-server`
+/// extracts on its own: with `--jinja`, the server swallows `<tool_call>` blocks straight out
+/// of the generated text (even without `tools` in the request, verified on Qwen4 templates)
+/// and answers HTTP 500 when the model truncates one. A tag it does not know streams through
+/// untouched, so the harness parses it client-side and a truncated call stays visible text.
+pub const HARNESS_OPEN_TAG: &str = "<HARNESS_CALL>";
+pub const HARNESS_CLOSE_TAG: &str = "</HARNESS_CALL>";
+
+/// `HARNESS_CALL` (our protocol) and `tool_call` (models trained on it anyway), both accepted.
 static TOOL_CALL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>").expect("valid tool_call regex")
+    Regex::new(r"(?s)<(?:HARNESS_CALL|tool_call)>\s*(\{.*?\})\s*</(?:HARNESS_CALL|tool_call)>")
+        .expect("valid tool_call regex")
 });
 
-/// Builds compact `<tool_call>` instructions for `ToolCallMode::TextFallback`.
+/// Builds the text-protocol instructions for `ToolCallMode::TextFallback`.
 #[must_use]
 pub fn format_tooltext_instructions(tools: &[ChatToolDef]) -> String {
     let mut out = String::from(
-        "To invoke a tool, emit one or more blocks using this exact XML format:\n\
-         <tool_call>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</tool_call>\n\n\
+        "To invoke a tool, emit one or more blocks using this exact format:\n\
+         <HARNESS_CALL>{\"name\":\"TOOL_NAME\",\"arguments\":{...}}</HARNESS_CALL>\n\n\
+         IMPORTANT: use exactly <HARNESS_CALL> as shown. Never emit <tool_call>, <functioncall> or <invoke> tags.\n\n\
          Available tools:\n",
     );
     for t in tools {
@@ -25,7 +36,7 @@ pub fn format_tooltext_instructions(tools: &[ChatToolDef]) -> String {
     out
 }
 
-/// Parses `<tool_call>{...}</tool_call>` blocks from assistant text, returning
+/// Parses `HARNESS_CALL` (and legacy `<tool_call>`) blocks from assistant text, returning
 /// `(visible_text_without_tags, extracted_calls)`.
 #[must_use]
 pub fn parse_text_tool_calls(text: &str) -> (String, Vec<ChatToolCall>) {
@@ -71,17 +82,33 @@ pub fn parse_text_tool_calls(text: &str) -> (String, Vec<ChatToolCall>) {
 
 /// Streaming prefix holdback buffer (adapted from `a0lite/extensions/tooltext.py`).
 ///
-/// Holds back partial `<tool_call>` opening tags and hides complete `<tool_call>...</tool_call>`
-/// spans from UI output while streaming text-mode tool calls.
-#[derive(Debug, Default)]
+/// Holds back partial opening tags and hides complete blocks from UI output while streaming
+/// text-mode tool calls. An unterminated block (model stopped mid-call) is flushed as visible
+/// text on `finish` so the failed attempt is never silently dropped.
+#[derive(Debug)]
 pub struct StreamingTagHoldback {
     pending: String,
     inside_tag: bool,
+    open_tag: &'static str,
+    close_tag: &'static str,
+}
+
+impl Default for StreamingTagHoldback {
+    fn default() -> Self {
+        Self::new(HARNESS_OPEN_TAG, HARNESS_CLOSE_TAG)
+    }
 }
 
 impl StreamingTagHoldback {
-    const OPEN_TAG: &'static str = "<tool_call>";
-    const CLOSE_TAG: &'static str = "</tool_call>";
+    /// Holdback for a specific tag pair (tests, legacy formats).
+    pub fn new(open_tag: &'static str, close_tag: &'static str) -> Self {
+        Self {
+            pending: String::new(),
+            inside_tag: false,
+            open_tag,
+            close_tag,
+        }
+    }
 
     /// Pushes a raw streamed text delta and returns the safe visible chunk to render.
     pub fn push(&mut self, chunk: &str) -> String {
@@ -90,24 +117,21 @@ impl StreamingTagHoldback {
 
         loop {
             if self.inside_tag {
-                if let Some(end_idx) = self.pending.find(Self::CLOSE_TAG) {
-                    self.pending.drain(..end_idx + Self::CLOSE_TAG.len());
+                if let Some(end_idx) = self.pending.find(self.close_tag) {
+                    self.pending.drain(..end_idx + self.close_tag.len());
                     self.inside_tag = false;
                     continue;
                 }
-                // Keep only enough tail to detect a split closing tag.
-                let keep = Self::CLOSE_TAG.len().saturating_sub(1);
-                if self.pending.len() > keep {
-                    let drop_until = floor_char_boundary(&self.pending, self.pending.len() - keep);
-                    self.pending.drain(..drop_until);
-                }
+                // Keep the whole pending block: on an unterminated call (model stopped
+                // mid-JSON) `finish` must be able to hand the raw attempt back. Tool-call
+                // blocks are small and bounded by `max_tokens`, so this cannot balloon.
                 break;
-            } else if let Some(start_idx) = self.pending.find(Self::OPEN_TAG) {
+            } else if let Some(start_idx) = self.pending.find(self.open_tag) {
                 visible.push_str(&self.pending[..start_idx]);
-                self.pending.drain(..start_idx + Self::OPEN_TAG.len());
+                self.pending.drain(..start_idx + self.open_tag.len());
                 self.inside_tag = true;
             } else {
-                let hold = trailing_prefix_len(&self.pending, Self::OPEN_TAG);
+                let hold = trailing_prefix_len(&self.pending, self.open_tag);
                 let emit_end = self.pending.len() - hold;
                 if emit_end > 0 {
                     visible.push_str(&self.pending[..emit_end]);
@@ -120,14 +144,12 @@ impl StreamingTagHoldback {
         visible
     }
 
-    /// Flushes any buffered non-tag text when the stream terminates.
+    /// Flushes any buffered text when the stream terminates. Inside a block, everything held
+    /// back (a truncated tool call) is handed back as visible text so a failed attempt stays
+    /// in the conversation instead of being dropped; outside, a partial tag prefix likewise
+    /// surfaces as the raw text it is.
     pub fn finish(&mut self) -> String {
-        if self.inside_tag {
-            self.pending.clear();
-            String::new()
-        } else {
-            std::mem::take(&mut self.pending)
-        }
+        std::mem::take(&mut self.pending)
     }
 }
 
@@ -144,21 +166,13 @@ fn trailing_prefix_len(haystack: &str, needle: &str) -> usize {
     0
 }
 
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn holdback_hides_split_tool_call_tags() {
-        let mut hb = StreamingTagHoldback::default();
+        let mut hb = StreamingTagHoldback::new("<tool_call>", "</tool_call>");
         let mut out = String::new();
         for piece in [
             "Checking files.<tool",
@@ -179,5 +193,52 @@ mod tests {
         assert_eq!(clean, "Hello");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "glob");
+    }
+
+    #[test]
+    fn parses_harness_call_blocks() {
+        let raw = "Je modifie.\n<HARNESS_CALL>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"a.rs\"}}</HARNESS_CALL>";
+        let (clean, calls) = parse_text_tool_calls(raw);
+        assert_eq!(clean, "Je modifie.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "edit_file");
+    }
+
+    #[test]
+    fn instructions_use_the_harness_tag_only() {
+        let tools = [ChatToolDef {
+            name: "read_file".to_owned(),
+            description: "read".to_owned(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let instructions = format_tooltext_instructions(&tools);
+        assert!(instructions.contains("<HARNESS_CALL>"));
+        assert!(instructions.contains("Never emit <tool_call>"));
+    }
+
+    #[test]
+    fn harness_holdback_hides_blocks_while_streaming() {
+        let mut hb = StreamingTagHoldback::default();
+        let mut out = String::new();
+        for piece in [
+            "Avant. <HAR",
+            "NESS_CALL>{\"name\":\"glob\",\"arguments\":{}}<",
+            "/HARNESS_CALL> Apr",
+            "\u{e8}s.",
+        ] {
+            out.push_str(&hb.push(piece));
+        }
+        out.push_str(&hb.finish());
+        assert_eq!(out, "Avant.  Apr\u{e8}s.");
+    }
+
+    #[test]
+    fn unterminated_block_is_flushed_as_visible_text() {
+        // The observed live failure: the model stops mid-call. The raw attempt must survive.
+        let mut hb = StreamingTagHoldback::default();
+        let mut out = String::new();
+        out.push_str(&hb.push("Edit. <HARNESS_CALL>{\"path\": \"src/main.rs\""));
+        out.push_str(&hb.finish());
+        assert_eq!(out, "Edit. {\"path\": \"src/main.rs\"");
     }
 }

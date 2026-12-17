@@ -1526,7 +1526,7 @@ impl AgentEngine {
                                 SurfaceOp::MetadataOnly,
                                 EventPayload::GuardTriggered {
                                     guard: "tooltext_fallback".to_owned(),
-                                    detail: "Le protocole natif d'appels d'outil échoue répétitivement; bascule du tour sur le protocole XML <tool_call>."
+                                    detail: "Le protocole natif d'appels d'outil échoue répétitivement; bascule du tour sur le protocole texte <HARNESS_CALL> (invisible pour llama-server, parsé côté client)."
                                         .to_owned(),
                                 },
                             );
