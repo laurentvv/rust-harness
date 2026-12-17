@@ -1378,6 +1378,9 @@ impl AgentEngine {
             let mut guard_retries = 0u32;
             let mut overflow_retries = 0u32;
             let mut extra_nudge: Option<String> = None;
+            // Switched on when llama-server keeps rejecting native tool-call JSON: the rest of
+            // the turn runs on the `<tool_call>` XML text protocol, parsed client-side.
+            let mut force_text_fallback = false;
 
             for _attempt in 0..5 {
                 let mut call_messages = messages.clone();
@@ -1405,7 +1408,11 @@ impl AgentEngine {
                     top_k: self.config.llama.top_k,
                     min_p: self.config.llama.min_p,
                     seed: retry_seed,
-                    tool_call_mode: self.config.llama.tool_call_mode,
+                    tool_call_mode: if force_text_fallback {
+                        harness_protocol::ToolCallMode::TextFallback
+                    } else {
+                        self.config.llama.tool_call_mode
+                    },
                 };
 
                 let mut rep_guard = RepetitionLoopGuard::new();
@@ -1509,6 +1516,21 @@ impl AgentEngine {
                     Err(e) if is_malformed_tool_json_error(&e) && guard_retries < 3 => {
                         guard_retries += 1;
                         retry_seed = Some(100 + u64::from(guard_retries));
+                        if guard_retries >= 2 && !force_text_fallback {
+                            // Native tool-call parsing keeps failing: fall back to the XML text
+                            // protocol for the rest of the turn instead of burning the last
+                            // retries on the same broken path.
+                            force_text_fallback = true;
+                            self.append_and_emit(
+                                &sid,
+                                SurfaceOp::MetadataOnly,
+                                EventPayload::GuardTriggered {
+                                    guard: "tooltext_fallback".to_owned(),
+                                    detail: "Le protocole natif d'appels d'outil échoue répétitivement; bascule du tour sur le protocole XML <tool_call>."
+                                        .to_owned(),
+                                },
+                            );
+                        }
                         self.append_and_emit(
                             &sid,
                             SurfaceOp::MetadataOnly,
@@ -2156,6 +2178,8 @@ impl AgentEngine {
         let mut steps_used = 0u32;
         let mut failed_reason: Option<String> = None;
         let mut child_anomaly = ResultAnomalyDetector::default();
+        let mut child_force_text_fallback = false;
+        let mut child_malformed_retries = 0u32;
 
         for step in 1..=max_steps {
             if cancel.is_cancelled() {
@@ -2183,7 +2207,11 @@ impl AgentEngine {
                 top_k: self.config.llama.top_k,
                 min_p: self.config.llama.min_p,
                 seed: None,
-                tool_call_mode: self.config.llama.tool_call_mode,
+                tool_call_mode: if child_force_text_fallback {
+                    harness_protocol::ToolCallMode::TextFallback
+                } else {
+                    self.config.llama.tool_call_mode
+                },
             };
             let props_snapshot = self.last_metrics.props.clone();
             let step_cancel = cancel.child_token();
@@ -2213,6 +2241,18 @@ impl AgentEngine {
             let res = match stream_res {
                 Ok(r) => r,
                 Err(e) if is_malformed_tool_json_error(&e) => {
+                    child_malformed_retries += 1;
+                    if child_malformed_retries >= 2 && !child_force_text_fallback {
+                        child_force_text_fallback = true;
+                        let _ = self.store.append_event(
+                            &child_sid,
+                            SurfaceOp::Append,
+                            EventPayload::UserMessage {
+                                text: "<system-reminder>Native tool-call parsing failed repeatedly; continue with the <tool_call> XML protocol.</system-reminder>".to_owned(),
+                                hidden: true,
+                            },
+                        );
+                    }
                     let _ = self.store.append_event(
                         &child_sid,
                         SurfaceOp::Append,
