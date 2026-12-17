@@ -408,15 +408,18 @@ impl LlamaClient {
                                     (format!("call_{index}"), String::new(), String::new())
                                 });
 
-                                if let Some(id) = tc.get("id").and_then(Value::as_str)
-                                    && !id.is_empty()
+                                if let Some(id) = tc
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
                                 {
                                     entry.0 = id.to_owned();
                                 }
                                 if let Some(fn_obj) = tc.get("function") {
-                                    let newly_named = if let Some(name) =
-                                        fn_obj.get("name").and_then(Value::as_str)
-                                        && !name.is_empty()
+                                    let newly_named = if let Some(name) = fn_obj
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
                                     {
                                         let was_empty = entry.1.is_empty();
                                         entry.1.push_str(name);
@@ -442,9 +445,10 @@ impl LlamaClient {
                                         abort_guard = Some((guard, reason));
                                         break 'outer;
                                     }
-                                    if let Some(args) =
-                                        fn_obj.get("arguments").and_then(Value::as_str)
-                                        && !args.is_empty()
+                                    if let Some(args) = fn_obj
+                                        .get("arguments")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
                                     {
                                         entry.2.push_str(args);
                                         if let StreamAction::Abort { reason, guard } =
