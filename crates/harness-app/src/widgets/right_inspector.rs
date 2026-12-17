@@ -410,6 +410,13 @@ fn show_context_tab(ui: &mut egui::Ui, state: &mut UiState) {
             .color(Palette::TEXT_MUTED),
         );
     });
+
+    // Per-turn telemetry: token budgets and compaction markers over the session's lifetime.
+    ui.add_space(8.0);
+    card_frame().show(ui, |ui| {
+        let series = state.usage_series_cached();
+        super::usage_chart::show_usage_chart(ui, series);
+    });
 }
 
 fn show_jobs_logs_tab(ui: &mut egui::Ui, state: &mut UiState) {

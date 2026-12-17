@@ -144,6 +144,9 @@ pub struct UiState {
     pub image_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
     pub markdown_cache: CommonMarkCache,
     pub highlighter: SyntaxHighlighter,
+    /// Cached per-step telemetry series, rebuilt only when the session or its events change.
+    usage_chart_cache: Option<(String, usize, i64)>,
+    pub usage_chart: crate::widgets::usage_chart::UsageSeries,
     pub toasts: Vec<ToastItem>,
     pub clipboard: Option<arboard::Clipboard>,
 }
@@ -226,11 +229,30 @@ impl UiState {
             image_textures: HashMap::new(),
             markdown_cache: CommonMarkCache::default(),
             highlighter: SyntaxHighlighter::default(),
+            usage_chart_cache: None,
+            usage_chart: crate::widgets::usage_chart::UsageSeries::default(),
             toasts: Vec::new(),
             clipboard: arboard::Clipboard::new().ok(),
         };
         s.refresh_workspace_files();
         s
+    }
+
+    /// Returns the cached per-step telemetry series for the current session, rebuilding it
+    /// only when the session or its event tail changed (the projection is O(events)).
+    pub fn usage_series_cached(&mut self) -> &crate::widgets::usage_chart::UsageSeries {
+        let sid = self
+            .active_session
+            .as_ref()
+            .map_or(String::new(), |s| s.id.clone());
+        let len = self.events.len();
+        let last_seq = self.events.last().map_or(0, |e| e.seq);
+        let stale = !matches!(&self.usage_chart_cache, Some((s, l, seq)) if *s == sid && *l == len && *seq == last_seq);
+        if stale {
+            self.usage_chart = crate::widgets::usage_chart::usage_series(&self.events);
+            self.usage_chart_cache = Some((sid, len, last_seq));
+        }
+        &self.usage_chart
     }
 
     pub fn send_cmd(&self, cmd: UiCommand) {
