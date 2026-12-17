@@ -227,7 +227,7 @@ pub struct ExternalHookConfig {
     pub timeout_secs: u64,
 }
 
-/// Top-level application configuration persisted in `%APPDATA%\rust-harness\config.toml`.
+/// Top-level application configuration persisted in `%APPDATA%\rust-harness\rust-harness\config\config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -335,7 +335,7 @@ impl ProjectConfigOverride {
 }
 
 impl AppConfig {
-    /// Returns the platform-standard global config path (`%APPDATA%\rust-harness\config.toml`).
+    /// Returns the platform-standard global config path (`%APPDATA%\rust-harness\rust-harness\config\config.toml`).
     #[must_use]
     pub fn global_config_path() -> Option<PathBuf> {
         ProjectDirs::from("dev", "rust-harness", "rust-harness")

@@ -198,7 +198,8 @@ pub fn apply_obsidian_theme(ctx: &egui::Context) {
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Palette::TEXT_MUTED);
     v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
-    v.widgets.inactive.bg_fill = Palette::CARD;
+    // `bg_fill` paints slider rails and checkbox boxes, which sit on `CARD` surfaces.
+    v.widgets.inactive.bg_fill = Palette::ELEVATED;
     v.widgets.inactive.weak_bg_fill = Palette::CARD;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, Palette::BORDER);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);

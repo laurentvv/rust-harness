@@ -14,11 +14,14 @@ pub fn show_left_sidebar(ui: &mut egui::Ui, state: &mut UiState) {
         .stroke(Stroke::new(1.0, Palette::BORDER))
         .inner_margin(Margin::same(10));
 
+    // Leave the chat column usable in a narrow window.
+    let max_width = (ui.ctx().content_rect().width() * 0.24).clamp(250.0, 420.0);
+
     egui::Panel::left("left_sidebar")
         .resizable(true)
         .default_size(250.0)
         .min_size(190.0)
-        .max_size(420.0)
+        .max_size(max_width)
         .frame(frame)
         .show_separator_line(false)
         .show(ui, |ui| {
@@ -238,7 +241,9 @@ fn show_sessions_tab(ui: &mut egui::Ui, state: &mut UiState) {
                             RichText::new(format!(
                                 "{} évts · {}",
                                 sess.event_count,
-                                sess.updated_at.format("%d/%m %H:%M")
+                                sess.updated_at
+                                    .with_timezone(&chrono::Local)
+                                    .format("%d/%m %H:%M")
                             ))
                             .size(10.5)
                             .color(Palette::TEXT_MUTED),
@@ -285,9 +290,14 @@ fn show_checkpoints_tab(ui: &mut egui::Ui, state: &mut UiState) {
                                     .strong(),
                             );
                             ui.label(
-                                RichText::new(cp.created_at.format("%H:%M:%S").to_string())
-                                    .size(10.5)
-                                    .color(Palette::TEXT_MUTED),
+                                RichText::new(
+                                    cp.created_at
+                                        .with_timezone(&chrono::Local)
+                                        .format("%H:%M:%S")
+                                        .to_string(),
+                                )
+                                .size(10.5)
+                                .color(Palette::TEXT_MUTED),
                             );
                             ui.horizontal(|ui| {
                                 if ui.small_button("↺ Fichiers").clicked() {

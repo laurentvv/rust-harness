@@ -15,9 +15,10 @@ use harness_llama::{
     props::poll_runtime_metrics,
 };
 use harness_protocol::{
-    AgentUpdate, AppConfig, ApprovalDecision, ApprovalMode, ApprovalRequest, CriterionItem,
-    EventPayload, FinishReason, LlamaMetrics, LlamaServerState, ProjectConfigOverride, StreamDelta,
-    SurfaceOp, TodoItem, TokenUsage, ToolCallRecord, ToolResultRecord, UiCommand,
+    AgentUpdate, AppConfig, ApprovalDecision, ApprovalMode, ApprovalRequest, BackgroundJobInfo,
+    CriterionItem, EventPayload, FinishReason, LlamaMetrics, LlamaServerState,
+    ProjectConfigOverride, StreamDelta, SurfaceOp, TodoItem, TokenUsage, ToolCallRecord,
+    ToolResultRecord, UiCommand,
 };
 use harness_tools::{
     BackgroundJobManager, CheckpointSink, FileTracker, MetadataSink, SpillPolicy, ToolContext,
@@ -27,13 +28,14 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 pub type PendingApprovalMap = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>;
@@ -191,8 +193,28 @@ impl AgentEngine {
         let panic_ui_tx = ui_tx.clone();
 
         // Bridge channel that calls `ctx.request_repaint()` when an update arrives for the UI.
+        // The 2 s telemetry tick re-sends metrics and background jobs even when nothing changed;
+        // each forwarded update repaints the UI, and with the default software renderer (WARP)
+        // a repaint costs seconds of CPU across the thread pool. Identical repeats are dropped.
         tokio::spawn(async move {
+            let mut last_metrics: Option<LlamaMetrics> = None;
+            let mut last_jobs: Option<Vec<BackgroundJobInfo>> = None;
             while let Some(upd) = raw_ui_rx.recv().await {
+                match &upd {
+                    AgentUpdate::Metrics(m) => {
+                        if last_metrics.as_ref() == Some(m) {
+                            continue;
+                        }
+                        last_metrics = Some(m.clone());
+                    }
+                    AgentUpdate::BackgroundJobs(jobs) => {
+                        if last_jobs.as_ref() == Some(jobs) {
+                            continue;
+                        }
+                        last_jobs = Some(jobs.clone());
+                    }
+                    _ => {}
+                }
                 let _ = ui_tx.send(upd);
                 if let Some(wake) = &on_update_wake {
                     wake();
@@ -653,11 +675,18 @@ impl AgentEngine {
             UiCommand::RevertFile { path } => {
                 let sid = self.current_session_id();
                 match self.store.revert_file_to_session_start(&sid, &path) {
-                    Ok(()) => {
+                    Ok(deleted) => {
                         self.tracker.clear();
                         self.emit_full_session_state();
                         let _ = self.ui_tx.send(AgentUpdate::Toast {
-                            message: format!("Fichier restauré: {}", path.display()),
+                            message: if deleted {
+                                format!(
+                                    "Fichier supprimé (créé pendant la session) : {}",
+                                    path.display()
+                                )
+                            } else {
+                                format!("Fichier restauré : {}", path.display())
+                            },
                             is_error: false,
                         });
                     }
@@ -1133,6 +1162,9 @@ impl AgentEngine {
             }
         }
 
+        // Event counts and `updated_at` changed during the turn: the sidebar list would
+        // otherwise keep showing the values from the last create/switch.
+        self.emit_sessions_list();
         self.emit_busy_status(false);
     }
 
@@ -1184,6 +1216,12 @@ impl AgentEngine {
         // Ensure llama-server is reachable (or auto-started).
         let base_url = self.config.llama.base_url();
         if !self.llama.probe_health(&base_url).await {
+            if !self.config.llama.auto_start {
+                anyhow::bail!(
+                    "llama-server injoignable sur {base_url} et démarrage automatique désactivé \
+                     (--no-autostart / auto_start = false)"
+                );
+            }
             let props = self
                 .llama
                 .ensure_started(&self.config.llama, Some(self.llama_log_tx.clone()))
@@ -2952,39 +2990,51 @@ pub async fn run_headless_prompt(
     workspace: PathBuf,
     mut config: AppConfig,
     prompt: String,
-) -> Result<String> {
+) -> Result<()> {
     // Headless execution has no interactive approval UI; auto-approve workspace operations.
     config.approval_mode = ApprovalMode::Yolo;
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
     let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
-    tokio::spawn(async move {
+    // stdout carries the answer only (streamed once); reasoning, errors and logs go to stderr.
+    let printer = tokio::spawn(async move {
+        let mut mid_line = false;
         while let Some(upd) = ui_rx.recv().await {
             match upd {
                 AgentUpdate::Stream(StreamDelta::Reasoning(r)) => eprint!("{r}"),
-                AgentUpdate::Stream(StreamDelta::Content(c)) => print!("{c}"),
-                AgentUpdate::LlamaLogLine(l) => info!("[llama-server] {l}"),
+                AgentUpdate::Stream(StreamDelta::Content(c)) if !c.is_empty() => {
+                    print!("{c}");
+                    let _ = std::io::stdout().flush();
+                    mid_line = !c.ends_with('\n');
+                }
+                // A new LLM round (after a tool batch) starts on its own line.
+                AgentUpdate::Stream(StreamDelta::TurnStarted { .. }) if mid_line => {
+                    println!();
+                    mid_line = false;
+                }
+                AgentUpdate::Toast {
+                    message,
+                    is_error: true,
+                } => eprintln!("{message}"),
+                // Shown with RUST_LOG=debug.
+                AgentUpdate::LlamaLogLine(l) => debug!("[llama-server] {l}"),
                 _ => {}
             }
+        }
+        if mid_line {
+            println!();
         }
     });
 
     let mut engine = AgentEngine::new(workspace, config, ui_tx)?;
     let turn_res = engine.run_single_turn(&prompt, &mut cmd_rx).await;
     engine.llama.stop().await;
+    // Dropping the engine closes the update channel; wait for the printer so the end of the
+    // answer is not lost when the process exits.
+    drop(engine);
+    let _ = tokio::time::timeout(Duration::from_secs(2), printer).await;
     turn_res?;
-    let events = engine.store().load_events(&engine.session_id())?;
-    let last_text = events
-        .iter()
-        .rev()
-        .find_map(|e| match &e.payload {
-            EventPayload::AssistantMessage { content, .. } if !content.is_empty() => {
-                Some(content.clone())
-            }
-            _ => None,
-        })
-        .unwrap_or_default();
-    Ok(last_text)
+    Ok(())
 }
 
 #[cfg(test)]

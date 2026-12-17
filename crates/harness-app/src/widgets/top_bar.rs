@@ -15,6 +15,8 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
         .frame(frame)
         .show_separator_line(false)
         .show(ui, |ui| {
+            // Below this width the full labels overlap: keep icons and the essential gauges.
+            let compact = ui.available_width() < 1200.0;
             ui.horizontal(|ui| {
                 // Brand & Workspace Picker
                 ui.label(
@@ -147,9 +149,13 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                     model_label.clone()
                 };
                 ui.label(
-                    RichText::new(format!("{short_model} · {status_text}"))
-                        .size(12.0)
-                        .color(Palette::TEXT_PRIMARY),
+                    RichText::new(if compact {
+                        status_text.clone()
+                    } else {
+                        format!("{short_model} · {status_text}")
+                    })
+                    .size(12.0)
+                    .color(Palette::TEXT_PRIMARY),
                 )
                 .on_hover_text(match &state.metrics.server_state {
                     LlamaServerState::Error(e) => e.clone(),
@@ -214,7 +220,11 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                         state.show_left_panel = !state.show_left_panel;
                     }
                     if ui
-                        .small_button(format!("{} Ctrl+K", regular::COMMAND))
+                        .small_button(if compact {
+                            regular::COMMAND.to_owned()
+                        } else {
+                            format!("{} Ctrl+K", regular::COMMAND)
+                        })
                         .on_hover_text("Palette de commandes")
                         .clicked()
                     {
@@ -230,8 +240,12 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(format!("{} Stop", regular::STOP))
-                                        .color(Palette::DANGER),
+                                    RichText::new(if compact {
+                                        regular::STOP.to_owned()
+                                    } else {
+                                        format!("{} Stop", regular::STOP)
+                                    })
+                                    .color(Palette::DANGER),
                                 )
                                 .fill(Palette::DANGER_BG),
                             )
@@ -240,7 +254,13 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                         {
                             state.send_cmd(UiCommand::StopTurn);
                         }
-                        let pause_lbl = if state.paused {
+                        let pause_lbl = if compact {
+                            if state.paused {
+                                regular::PLAY.to_owned()
+                            } else {
+                                regular::PAUSE.to_owned()
+                            }
+                        } else if state.paused {
                             format!("{} Reprendre", regular::PLAY)
                         } else {
                             format!("{} Pause", regular::PAUSE)
@@ -297,11 +317,13 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                     ui.separator();
 
                     // Live tok/s + Sparkline + KV Cache Hit % + Circular Context Gauge
-                    draw_tps_sparkline(
-                        ui,
-                        &state.metrics.gen_history_tok_s,
-                        state.metrics.gen_tok_s,
-                    );
+                    if !compact {
+                        draw_tps_sparkline(
+                            ui,
+                            &state.metrics.gen_history_tok_s,
+                            state.metrics.gen_tok_s,
+                        );
+                    }
 
                     let kv_ratio = if state.metrics.kv_cache_hit_ratio.is_finite() {
                         state.metrics.kv_cache_hit_ratio.clamp(0.0, 1.0)
@@ -338,7 +360,7 @@ fn draw_status_dot(ui: &mut egui::Ui, color: Color32, pulsing: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
     let center = rect.center();
     let painter = ui.painter();
-    if pulsing {
+    if pulsing && !crate::state::software_render(ui.ctx()) {
         let t = ui.input(|i| i.time) as f32;
         let alpha = ((t * 4.0).sin() * 0.5 + 0.5) * 0.45 + 0.15;
         painter.circle_filled(center, 6.0, color.gamma_multiply(alpha));

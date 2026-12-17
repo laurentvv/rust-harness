@@ -92,8 +92,29 @@ impl eframe::App for RustHarnessApp {
     }
 }
 
+/// The binary keeps the console subsystem so `--headless` can print to the terminal it was
+/// started from. In GUI mode, a console that exists only for this process (launched from
+/// Explorer, a shortcut or `Start-Process`) is an empty stray window: detach from it. A console
+/// shared with a parent shell is kept, so logs still reach the terminal during development.
+#[cfg(windows)]
+fn detach_private_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut pids = [0u32; 2];
+    // SAFETY: the buffer is valid for `pids.len()` u32 writes; both calls have no other preconditions.
+    unsafe {
+        if GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn detach_private_console() {}
+
 fn main() -> Result<()> {
+    // Logs go to stderr so that `--headless` keeps stdout for the answer alone.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -103,6 +124,16 @@ fn main() -> Result<()> {
     let workspace = cli
         .workspace
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    // A mistyped path must not be silently created by the engine's first write.
+    anyhow::ensure!(
+        workspace.is_dir(),
+        "workspace introuvable (dossier inexistant) : {}",
+        workspace.display()
+    );
+    anyhow::ensure!(
+        cli.headless.as_ref().is_none_or(|p| !p.trim().is_empty()),
+        "--headless : prompt vide"
+    );
     let workspace = dunce::canonicalize(&workspace).unwrap_or(workspace);
 
     let mut base_config = AppConfig::load_global().unwrap_or_default();
@@ -127,10 +158,7 @@ fn main() -> Result<()> {
         if cli.no_autostart {
             config.llama.auto_start = false;
         }
-        let output = runtime.block_on(run_headless_prompt(workspace, config, prompt))?;
-        if !output.is_empty() {
-            println!("\n{output}");
-        }
+        runtime.block_on(run_headless_prompt(workspace, config, prompt))?;
         return Ok(());
     }
 
@@ -141,6 +169,9 @@ fn main() -> Result<()> {
         config.llama.auto_start = false;
     }
 
+    detach_private_console();
+
+    let software_render = !cli.gpu;
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
     if !cli.gpu {
         let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
@@ -200,10 +231,18 @@ fn main() -> Result<()> {
         Box::new(move |cc| {
             theme::configure_fonts(&cc.egui_ctx);
             theme::apply_obsidian_theme(&cc.egui_ctx);
+            state::set_software_render(&cc.egui_ctx, software_render);
 
             let egui_ctx = cc.egui_ctx.clone();
             let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                egui_ctx.request_repaint();
+                if software_render {
+                    // Streaming wakes the UI once per token: under WARP that would saturate
+                    // every core (and slow llama-server's CPU-offloaded experts). egui keeps the
+                    // earliest pending deadline, so this caps repaints at ~4 per second.
+                    egui_ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                } else {
+                    egui_ctx.request_repaint();
+                }
             });
 
             let handle = runtime.block_on(async {

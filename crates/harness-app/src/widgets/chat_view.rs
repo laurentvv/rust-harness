@@ -38,6 +38,16 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/llama", "Configurer llama-server / profil VRAM"),
 ];
 
+/// `ui.spinner()` asks for a new frame on every frame. With the CPU software renderer each frame
+/// costs seconds of CPU, so a static hourglass stands in for it there.
+fn busy_indicator(ui: &mut egui::Ui) {
+    if crate::state::software_render(ui.ctx()) {
+        ui.label(RichText::new(regular::HOURGLASS_MEDIUM).color(Palette::TEXT_MUTED));
+    } else {
+        ui.spinner();
+    }
+}
+
 pub fn show_chat_view(ui: &mut egui::Ui, state: &mut UiState) {
     let central_frame = Frame::new()
         .fill(Palette::CANVAS)
@@ -100,7 +110,15 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                         if *hidden {
                             return;
                         }
-                        show_user_card(ui, text);
+                        if text == "[Request interrupted by user]" {
+                            ui.label(
+                                RichText::new(format!("{} Réponse interrompue", regular::STOP))
+                                    .size(11.5)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                        } else {
+                            show_user_card(ui, text);
+                        }
                         ui.add_space(10.0);
                     }
                     EventPayload::AssistantMessage {
@@ -324,7 +342,7 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                         .inner_margin(Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spinner();
+                                busy_indicator(ui);
                                 ui.label(
                                     RichText::new(format!("{} {}", regular::WRENCH, tb.name))
                                         .strong()
@@ -348,7 +366,7 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                     && state.pending_approvals.is_empty()
                 {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        busy_indicator(ui);
                         if let Some((progress, tokens, tps)) = state.prefill_progress {
                             ui.add(
                                 egui::ProgressBar::new(progress.clamp(0.0, 1.0))
@@ -446,34 +464,61 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
             }
 
             ui.add_space(16.0);
+            // Re-issued every frame until the bottom is actually reached (see below): a single
+            // request targets the bottom of the current layout, which is stale whenever the
+            // content or the viewport still changes size on the next frames (session load,
+            // composer growth, markdown laid out late, the reply arriving after the request).
             if state.scroll_to_bottom_requested {
                 ui.scroll_to_cursor(Some(Align::BOTTOM));
-                state.scroll_to_bottom_requested = false;
             }
         });
 
     // Track whether the user scrolled away from the bottom. Runs on every frame: skipping it
     // on programmatic-scroll frames is what let the scroll lock fight the user's wheel during
-    // streaming.
+    // streaming. A pending scroll-to-bottom request is cancelled as soon as the user scrolls,
+    // and otherwise kept until the bottom is reached.
     let max_scroll = (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
-    if max_scroll > 20.0 {
-        state.stick_to_bottom = scroll_output.state.clamped_offset().y >= max_scroll - 28.0;
-    } else {
+    let offset = scroll_output.state.clamped_offset().y;
+    let user_scrolled = ui.rect_contains_pointer(scroll_output.inner_rect)
+        && ui.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+        });
+    if user_scrolled {
+        state.scroll_to_bottom_requested = false;
+    }
+    if state.scroll_to_bottom_requested {
+        if offset >= max_scroll - 1.0 {
+            state.scroll_to_bottom_requested = false;
+        }
         state.stick_to_bottom = true;
+    } else {
+        state.stick_to_bottom = max_scroll <= 20.0 || offset >= max_scroll - 28.0;
     }
 
     if !state.stick_to_bottom {
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .small_button(format!("{} Revenir en bas", regular::ARROW_DOWN))
-                    .clicked()
-                {
-                    state.stick_to_bottom = true;
-                    state.scroll_to_bottom_requested = true;
-                }
-            });
-        });
+        // Laid over the bottom-right corner of the timeline: placed after the scroll area it
+        // would land below the composer, out of sight.
+        let size = egui::vec2(132.0, 24.0);
+        let rect = egui::Rect::from_min_size(
+            scroll_output.inner_rect.right_bottom() - size - egui::vec2(18.0, 10.0),
+            size,
+        );
+        if ui
+            .put(
+                rect,
+                egui::Button::new(
+                    RichText::new(format!("{} Revenir en bas", regular::ARROW_DOWN)).size(12.0),
+                )
+                .fill(Palette::CARD),
+            )
+            .clicked()
+        {
+            state.stick_to_bottom = true;
+            state.scroll_to_bottom_requested = true;
+        }
     }
 
     if let Some(txt) = copy_text {
@@ -653,7 +698,7 @@ fn show_thinking_card(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 if streaming {
-                    ui.spinner();
+                    busy_indicator(ui);
                 }
                 let caret = if expanded {
                     regular::CARET_DOWN
@@ -1009,6 +1054,16 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
                     ),
             );
 
+            // Give the keyboard back once the palette, settings or goal window has closed.
+            if state.modal_was_open
+                && !(state.show_command_palette
+                    || state.show_settings_modal
+                    || state.show_goal_modal)
+            {
+                resp.request_focus();
+                ui.ctx().request_repaint();
+            }
+
             // Reliable Windows Ctrl+V fallback when winit/egui did not emit Event::Paste
             let ctrl_v =
                 resp.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(Key::V));
@@ -1099,14 +1154,8 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
             }
 
             ui.add_space(4.0);
+            // The button is placed first so a narrow window truncates the hint, never the button.
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(
-                        "Entrée: Envoyer/Steer · Shift+Entrée: Ligne · Tab: File · F2: Interrompre · F6: Pause · Ctrl+K: Palette",
-                    )
-                    .size(10.5)
-                    .color(Palette::TEXT_DIM),
-                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send_lbl = if state.busy {
                         format!("{} Steer", regular::PAPER_PLANE_RIGHT)
@@ -1122,6 +1171,18 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
                     {
                         state.submit_composer(false, false);
                     }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Entrée: Envoyer/Steer · Shift+Entrée: Ligne · Tab: File · F2: Interrompre · F6: Pause · Ctrl+K: Palette",
+                                )
+                                .size(10.5)
+                                .color(Palette::TEXT_DIM),
+                            )
+                            .truncate(),
+                        );
+                    });
                 });
             });
         });

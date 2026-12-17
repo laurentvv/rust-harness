@@ -24,6 +24,9 @@ pub fn show_modals_and_toasts(ui: &mut egui::Ui, state: &mut UiState) {
         show_screenshot_modal(&ctx, state, shot_path);
     }
 
+    state.modal_was_open =
+        state.show_command_palette || state.show_settings_modal || state.show_goal_modal;
+
     // Floating Toasts top-right
     if !state.toasts.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
@@ -481,11 +484,14 @@ fn show_goal_modal(ctx: &egui::Context, state: &mut UiState) {
         .show(ctx, |ui| {
             ui.label("Décrivez l'objectif à atteindre en boucle autonome (max 20 tours, pause auto si bloqué) :");
             ui.add_space(6.0);
-            ui.add(
+            let goal = ui.add(
                 egui::TextEdit::multiline(&mut state.goal_input)
                     .desired_width(ui.available_width())
                     .desired_rows(3),
             );
+            if !state.modal_was_open {
+                goal.request_focus();
+            }
             ui.add_space(4.0);
             if ui
                 .checkbox(

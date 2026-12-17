@@ -15,11 +15,14 @@ pub fn show_right_inspector(ui: &mut egui::Ui, state: &mut UiState) {
         .stroke(Stroke::new(1.0, Palette::BORDER))
         .inner_margin(Margin::same(10));
 
+    // Leave the chat column usable in a narrow window.
+    let max_width = (ui.ctx().content_rect().width() * 0.34).clamp(270.0, 680.0);
+
     egui::Panel::right("right_inspector")
         .resizable(true)
         .default_size(390.0)
         .min_size(270.0)
-        .max_size(680.0)
+        .max_size(max_width)
         .frame(frame)
         .show_separator_line(false)
         .show(ui, |ui| {
@@ -73,13 +76,13 @@ fn show_diffs_tab(ui: &mut egui::Ui, state: &mut UiState) {
             let revert_path = state
                 .diffs
                 .get(state.selected_diff_idx)
-                .map(|d| d.path.clone());
-            if let Some(path) = revert_path
+                .map(|d| (d.path.clone(), d.before_content.is_none()));
+            if let Some((path, created)) = revert_path
                 && ui
                     .small_button(format!("{} Revert fichier", regular::ARROW_U_UP_LEFT))
                     .clicked()
             {
-                state.send_cmd(UiCommand::RevertFile { path });
+                state.confirm_revert_file(path, created);
             }
         });
     });

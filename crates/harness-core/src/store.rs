@@ -22,6 +22,12 @@ impl EventStore {
         let dir = workspace.join(".rust-harness");
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("failed to create {}", dir.display()))?;
+        // Keep the local database and spill files out of the project's `git status`;
+        // `config.toml`, memory and skills stay versionable. Never overwrite a user's file.
+        let ignore = dir.join(".gitignore");
+        if !ignore.exists() {
+            let _ = std::fs::write(&ignore, "/.gitignore\n/sessions.db*\n/spills/\n");
+        }
         Self::open_path(&dir.join("sessions.db"))
     }
 
@@ -557,7 +563,14 @@ impl EventStore {
         }
 
         let mut out = Vec::new();
-        for (path, (before, after)) in by_file {
+        for (path, (before, recorded_after)) in by_file {
+            // Diff against what is on disk now: a revert, a shell command or an external edit
+            // changes the file without recording a checkpoint.
+            let after = match std::fs::read_to_string(&path) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => recorded_after,
+            };
             // Checkpoints hold the exact on-disk text (BOM, CRLF). Diffs are about changed
             // lines, so they are computed and displayed on the LF-normalized form.
             let before = before.as_deref().map(display_text);
@@ -586,7 +599,8 @@ impl EventStore {
     }
 
     /// Reverts a single file back to its earliest recorded `before_content` in this session.
-    pub fn revert_file_to_session_start(&self, session_id: &str, file_path: &Path) -> Result<()> {
+    /// Returns `true` when the file was deleted because it did not exist at session start.
+    pub fn revert_file_to_session_start(&self, session_id: &str, file_path: &Path) -> Result<bool> {
         let target_str = file_path.to_string_lossy().into_owned();
         let row: Option<(i64, Option<String>)> = {
             let conn = self.conn.lock();
@@ -610,10 +624,12 @@ impl EventStore {
                 );
             };
             harness_protocol::fsutil::write_atomic(file_path, text.as_bytes())?;
-        } else if file_path.exists() {
+            return Ok(false);
+        }
+        if file_path.exists() {
             std::fs::remove_file(file_path)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Three-way rewind (ported from ZCode `workspace-checkpoints.ts`):
@@ -987,6 +1003,34 @@ fn payload_kind(p: &EventPayload) -> &'static str {
 mod tests {
     use super::*;
     use harness_protocol::{FinishReason, TokenUsage};
+
+    #[test]
+    fn revert_of_a_created_file_deletes_it_and_clears_its_diff() {
+        let ws = std::env::temp_dir().join(format!("rh_store_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let file = ws.join("new.rs");
+        std::fs::write(&file, "fn a() {}\n").unwrap();
+
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let sess = store.create_session(&ws, "Main", None).unwrap();
+        store
+            .record_checkpoint(
+                &sess.id,
+                1,
+                "write new.rs",
+                &file,
+                false,
+                None,
+                Some("fn a() {}\n"),
+            )
+            .unwrap();
+        assert_eq!(store.session_diffs(&sess.id, &ws).unwrap().len(), 1);
+
+        assert!(store.revert_file_to_session_start(&sess.id, &file).unwrap());
+        assert!(!file.exists());
+        assert!(store.session_diffs(&sess.id, &ws).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 
     #[test]
     fn event_store_roundtrip_fork_and_3way_rewind() {

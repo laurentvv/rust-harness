@@ -83,3 +83,8 @@ Run the §2 loop (bootstrap → log → sync → re-bootstrap on error). A featu
 - **egui 0.38 APIs**: `eframe::App` uses `fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame)`. Panels use `egui::Panel::top/bottom/left/right` and `egui::CentralPanel::default()`.
 - **KV-Cache Discipline**: Never mutate Node 0's system prompt mid-session; emit dynamic workspace/section changes as trailing `<system-reminder>` user messages. Keep `render_tool_result_content()` deterministic between live execution and replay.
 - **Safety & Checkpoints**: Never bypass `FileTracker` CAS read-before-edit checks in `harness-tools`; always record pre/post file snapshots via `CheckpointSink` so 3-way `/rewind` remains atomic.
+
+## Pitfalls & lessons
+- [2026-12-17] GUI visual testing — `PrintWindow`-based captures (computer-use `screenshot` with `window_query`) return stale frames for this DX12 window: capture the real screen (`Graphics.CopyFromScreen` over the window rect) before concluding a widget is not drawn.
+- [2026-12-17] GUI launch — `Start-Process -RedirectStandardOutput/-Error` blocks the calling MCP shell until the app exits; launch through a hidden `powershell -Command "& exe ... *> log"` instead. `tracing` logs go to stdout, not stderr.
+- [2026-12-17] UI performance — under the default WARP renderer one frame costs ~1 s of CPU spread over the Windows thread pool: never add per-frame animations, `ui.spinner()` or unconditional `request_repaint()`; gate them on `state::software_render(ctx)` and only wake the UI on real changes.

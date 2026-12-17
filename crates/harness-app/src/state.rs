@@ -128,6 +128,8 @@ pub struct UiState {
     pub palette_query: String,
     pub palette_selected_idx: usize,
     pub palette_just_opened: bool,
+    /// A modal was open on the previous frame: once it closes, the composer takes focus back.
+    pub modal_was_open: bool,
     pub show_settings_modal: bool,
     pub settings_draft: AppConfig,
     pub goal_input: String,
@@ -217,6 +219,7 @@ impl UiState {
             palette_query: String::new(),
             palette_selected_idx: 0,
             palette_just_opened: false,
+            modal_was_open: false,
             show_settings_modal: false,
             goal_input: String::new(),
             show_goal_modal: false,
@@ -268,6 +271,29 @@ impl UiState {
         {
             self.last_pause_toggle = Some(Instant::now());
             self.send_cmd(UiCommand::TogglePause);
+        }
+    }
+
+    /// Reverting overwrites or deletes a file with no undo: it takes a second click.
+    pub fn confirm_revert_file(&mut self, path: PathBuf, created_in_session: bool) {
+        let key = format!("revert:{}", path.display());
+        let armed = self
+            .delete_confirm
+            .as_ref()
+            .is_some_and(|(id, at)| *id == key && at.elapsed() < Duration::from_secs(3));
+        if armed {
+            self.delete_confirm = None;
+            self.send_cmd(UiCommand::RevertFile { path });
+        } else {
+            self.delete_confirm = Some((key, Instant::now()));
+            self.push_toast(
+                if created_in_session {
+                    "Ce fichier a été créé pendant la session : cliquer à nouveau pour le SUPPRIMER."
+                } else {
+                    "Cliquer à nouveau pour annuler toutes les modifications de ce fichier."
+                },
+                created_in_session,
+            );
         }
     }
 
@@ -844,6 +870,22 @@ pub fn parse_llama_prefill_line(line: &str) -> Option<(f32, usize, f32)> {
         .parse::<f32>()
         .ok()?;
     Some((progress.clamp(0.0, 1.0), n_tokens, tps))
+}
+
+fn software_render_id() -> egui::Id {
+    egui::Id::unique("rust_harness_software_render")
+}
+
+/// Records, in the egui context, whether the CPU software renderer (WARP) is in use.
+pub fn set_software_render(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(software_render_id(), on));
+}
+
+/// True when frames are rendered by the CPU software renderer (WARP): animations are skipped.
+#[must_use]
+pub fn software_render(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(software_render_id()))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
