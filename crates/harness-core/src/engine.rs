@@ -1593,10 +1593,10 @@ impl AgentEngine {
                             // In text mode the model must abandon its `<tool_call>` habit: the
                             // server extracts those from the raw output and 500s on a truncated
                             // block before our client protocol can help.
-                            "<system-reminder>Your previous tool call failed. Reply with ONE tool invocation in EXACTLY this format and nothing else:\n<HARNESS_CALL>{\"name\":\"TOOL\",\"arguments\":{...}}</HARNESS_CALL>\nNever write <tool_call>. Keep the JSON complete and small (one focused call).</system-reminder>"
+                            "<system-reminder>Your previous tool call failed. Reply with ONE tool invocation in EXACTLY this format and nothing else:\n<HARNESS_CALL>{\"name\":\"TOOL\",\"arguments\":{...}}</HARNESS_CALL>\nNever write <tool_call>. Keep the JSON complete and small (one focused call); if it carries file content, write only the first ~150 lines with `write_file`, then extend the file with `edit_file` chunks (~100 lines each).</system-reminder>"
                                 .to_owned()
                         } else {
-                            "<system-reminder>Your previous tool call failed because its JSON arguments were malformed or truncated. Re-issue the tool call with valid JSON (emit one focused tool call at a time if arguments are large).</system-reminder>"
+                            "<system-reminder>Your previous tool call failed: its JSON arguments were malformed or cut by the output token limit. Re-issue a SMALLER call — for file writes, `write_file` only the first ~150 lines, then extend the file with `edit_file` calls (~100 lines each). Never re-emit a large file in one tool call.</system-reminder>"
                                 .to_owned()
                         });
                         continue;
@@ -1770,7 +1770,7 @@ impl AgentEngine {
                             ok: false,
                             content: render_tool_result_content(
                                 false,
-                                "Tool call arguments were truncated due to output length limit (`finish_reason == length`). Re-issue the tool call concisely.",
+                                "Tool call arguments were truncated by the output token limit (the JSON string ended mid-content). Do NOT re-emit the whole content in one call: split the work — first `write_file` with only the first ~150 lines, then append the remaining sections with `edit_file` calls of ~100 lines each until done.",
                             ),
                             diff_preview: None,
                             spill_path: None,
