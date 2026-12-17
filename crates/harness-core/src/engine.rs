@@ -2056,7 +2056,11 @@ impl AgentEngine {
                 self.session_allowed_tools.insert(tc.name.clone());
                 Ok(())
             }
-            ApprovalDecision::Reject => Err(format!("User rejected `{}` execution.", tc.name)),
+            ApprovalDecision::Reject => Err(format!(
+                "User rejected `{}` execution. Do not attempt the same change through another \
+                 tool (shell included): ask the user how to proceed, or continue without it.",
+                tc.name
+            )),
         }
     }
 

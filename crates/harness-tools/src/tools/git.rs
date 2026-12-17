@@ -17,7 +17,7 @@ impl Tool for GitStatusTool {
     }
 
     fn description(&self) -> &'static str {
-        "Show current git branch and working tree status (`git status -sb`)."
+        "Show current git branch, working tree status (`git status -sb`) and the latest commits."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -37,7 +37,7 @@ impl Tool for GitStatusTool {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
-            let (ok, output) = run_git(&ctx.workspace, &["status", "-sb"]).await?;
+            let (ok, output) = status_report(&ctx.workspace).await?;
             let spill = ctx.spill.apply("git_status", &output)?;
             let mut out = if ok {
                 ToolOutput::ok(spill.inline_text)
@@ -120,6 +120,22 @@ impl Tool for GitDiffTool {
     }
 }
 
+/// `git status -sb` says nothing about history, and a model reading only that concluded that a
+/// repository with commits had none: state the latest commits explicitly.
+async fn status_report(workspace: &std::path::Path) -> Result<(bool, String)> {
+    let (ok, status) = run_git(workspace, &["status", "-sb"]).await?;
+    if !ok {
+        return Ok((false, status));
+    }
+    let (has_log, log) = run_git(workspace, &["log", "-5", "--oneline", "--no-decorate"]).await?;
+    let history = if has_log && !log.trim().is_empty() {
+        format!("Latest commits:\n{}", log.trim_end())
+    } else {
+        "No commits yet.".to_owned()
+    };
+    Ok((true, format!("{}\n\n{history}", status.trim_end())))
+}
+
 async fn run_git(workspace: &std::path::Path, args: &[&str]) -> Result<(bool, String)> {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "core.fsmonitor=false"])
@@ -145,5 +161,40 @@ async fn run_git(workspace: &std::path::Path, args: &[&str]) -> Result<(bool, St
         Ok((true, stdout.into_owned()))
     } else {
         Ok((false, format!("{stdout}\n{stderr}").trim().to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn status_report_states_whether_commits_exist() {
+        let ws = std::env::temp_dir().join(format!("rh-git-status-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).expect("temp workspace");
+        assert!(run_git(&ws, &["init", "-q"]).await.expect("git init").0);
+
+        let (ok, empty) = status_report(&ws).await.expect("status");
+        assert!(ok && empty.contains("No commits yet."), "{empty}");
+
+        let commit = [
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base commit",
+        ];
+        assert!(run_git(&ws, &commit).await.expect("git commit").0);
+
+        let (ok, report) = status_report(&ws).await.expect("status");
+        assert!(ok && report.contains("Latest commits:"), "{report}");
+        assert!(report.contains("base commit"), "{report}");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

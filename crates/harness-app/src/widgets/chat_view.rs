@@ -378,7 +378,11 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                             );
                         } else {
                             ui.label(
-                                RichText::new("Préfill / génération locale en cours...")
+                                RichText::new(if state.paused {
+                                    "Pause demandée : arrêt avant l'étape suivante (F6 pour reprendre)"
+                                } else {
+                                    "Préfill / génération locale en cours..."
+                                })
                                     .size(12.0)
                                     .color(Palette::TEXT_MUTED),
                             );
@@ -907,6 +911,66 @@ pub fn render_compact_diff(ui: &mut egui::Ui, unified_diff: &str) {
         });
 }
 
+fn composer_id() -> egui::Id {
+    egui::Id::unique("main_composer_input")
+}
+
+/// egui only feeds the keyboard to a `TextEdit` that already had focus when it was drawn, and a
+/// click grants focus afterwards. A slow frame (software rendering) batches the click with the
+/// typing that follows, which was then silently lost: grant focus before the field is drawn.
+fn focus_composer_on_press(ui: &egui::Ui, state: &UiState) {
+    if state.show_command_palette || state.show_settings_modal || state.show_goal_modal {
+        return;
+    }
+    let Some(last) = ui.ctx().read_response(composer_id()) else {
+        return;
+    };
+    let pressed_inside = ui.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if last.rect.contains(*pos)
+            )
+        })
+    });
+    // `layer_id_at` rules out a toast or window covering the field.
+    if pressed_inside
+        && ui
+            .input(|i| i.pointer.interact_pos())
+            .and_then(|pos| ui.ctx().layer_id_at(pos))
+            .is_none_or(|layer| layer == last.layer_id)
+    {
+        ui.memory_mut(|m| m.request_focus(composer_id()));
+    }
+}
+
+/// Cuts this frame's input after the first plain Enter and keeps the rest for the next frame, so
+/// that text typed behind Enter is not sent with the message. Returns whether Enter was pressed.
+fn split_input_at_enter(ui: &egui::Ui, deferred: &mut Vec<egui::Event>) -> bool {
+    ui.input_mut(|i| {
+        let enter = i.events.iter().position(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.shift
+            )
+        });
+        if let Some(index) = enter {
+            deferred.extend(i.events.split_off(index + 1));
+        }
+        enter.is_some()
+    })
+}
+
 fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
     // Active `@` file autocomplete or `/` slash command popup above the composer
     let trimmed_end = state.composer_input.trim_end();
@@ -1039,15 +1103,35 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
+            // Input held back by `split_input_at_enter` on the previous frame goes first.
+            if !state.deferred_input.is_empty() {
+                let mut events = std::mem::take(&mut state.deferred_input);
+                ui.input_mut(|i| {
+                    events.append(&mut i.events);
+                    i.events = events;
+                });
+            }
+            focus_composer_on_press(ui, state);
+            let send_requested = ui.memory(|m| m.has_focus(composer_id()))
+                && split_input_at_enter(ui, &mut state.deferred_input);
+            if !state.deferred_input.is_empty() {
+                ui.ctx().request_repaint();
+            }
+
             let prev_text = state.composer_input.clone();
             let prev_len = prev_text.len();
             let had_paste_event =
                 ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
             let resp = ui.add(
                 egui::TextEdit::multiline(&mut state.composer_input)
-                    .id_salt("main_composer_input")
+                    .id(composer_id())
                     .desired_width(ui.available_width())
                     .desired_rows(3)
+                    // Plain Enter sends; only Shift+Enter inserts a newline.
+                    .return_key(egui::KeyboardShortcut::new(
+                        egui::Modifiers::SHIFT,
+                        Key::Enter,
+                    ))
                     .frame(Frame::new())
                     .hint_text(
                         "Demander une modification, @fichier, /compact, /goal <objectif>…",
@@ -1120,31 +1204,10 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
 
             // Keyboard handling when composer has focus
             if resp.has_focus() {
-                let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                let shift = ui.input(|i| i.modifiers.shift);
                 let tab = ui.input(|i| i.key_pressed(Key::Tab));
                 let f2 = ui.input(|i| i.key_pressed(Key::F2));
 
-                if enter && !shift {
-                    // Undo the newline egui inserted at the caret: it sits at the first
-                    // divergence from `prev_text`, not necessarily at the end (and popping the
-                    // last byte used to eat a legitimate trailing newline instead).
-                    if state.composer_input.len() == prev_text.len() + 1 {
-                        let prefix = prev_text
-                            .char_indices()
-                            .zip(state.composer_input.char_indices())
-                            .take_while(|((_, a), (_, b))| a == b)
-                            .last()
-                            .map_or(0, |((idx, ch), _)| idx + ch.len_utf8());
-                        if state.composer_input.is_char_boundary(prefix)
-                            && state
-                                .composer_input
-                                .get(prefix..prefix + 1)
-                                .is_some_and(|c| c == "\n")
-                        {
-                            state.composer_input.replace_range(prefix..prefix + 1, "");
-                        }
-                    }
+                if send_requested {
                     state.submit_composer(false, false);
                 } else if tab && state.busy {
                     state.submit_composer(true, false);
@@ -1186,4 +1249,125 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
                 });
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_protocol::{AppConfig, UiCommand};
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    fn test_state() -> (UiState, UnboundedReceiver<UiCommand>) {
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (_update_tx, update_rx) = unbounded_channel();
+        let workspace = std::env::temp_dir().join("rust-harness-ui-test-missing");
+        let state = UiState::new(workspace, AppConfig::default(), cmd_tx, update_rx);
+        (state, cmd_rx)
+    }
+
+    fn frame(ctx: &egui::Context, state: &mut UiState, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| show_composer(ui, state))
+            .textures_delta
+            .clear();
+    }
+
+    fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    fn text(value: &str) -> egui::Event {
+        egui::Event::Text(value.to_owned())
+    }
+
+    /// Lays the composer out once and returns the centre of its text field.
+    fn composer_pos(ctx: &egui::Context, state: &mut UiState) -> egui::Pos2 {
+        frame(ctx, state, Vec::new());
+        ctx.read_response(composer_id())
+            .expect("composer drawn")
+            .rect
+            .center()
+    }
+
+    #[test]
+    fn keeps_text_batched_with_the_click_that_focuses_the_composer() {
+        let ctx = egui::Context::default();
+        let (mut state, _cmd_rx) = test_state();
+        let pos = composer_pos(&ctx, &mut state);
+
+        let mut events = click(pos);
+        events.push(text("Crée"));
+        frame(&ctx, &mut state, events);
+
+        assert_eq!(state.composer_input, "Crée");
+    }
+
+    #[test]
+    fn keys_typed_after_enter_stay_in_the_composer() {
+        let ctx = egui::Context::default();
+        let (mut state, mut cmd_rx) = test_state();
+        let pos = composer_pos(&ctx, &mut state);
+        frame(&ctx, &mut state, click(pos));
+
+        frame(
+            &ctx,
+            &mut state,
+            vec![
+                text("premier"),
+                key(Key::Enter, egui::Modifiers::NONE),
+                text("suite"),
+            ],
+        );
+        frame(&ctx, &mut state, Vec::new());
+
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(UiCommand::SendPrompt { text }) if text == "premier")
+        );
+        assert_eq!(state.composer_input, "suite");
+    }
+
+    #[test]
+    fn shift_enter_inserts_a_newline_without_sending() {
+        let ctx = egui::Context::default();
+        let (mut state, mut cmd_rx) = test_state();
+        let pos = composer_pos(&ctx, &mut state);
+        frame(&ctx, &mut state, click(pos));
+
+        frame(
+            &ctx,
+            &mut state,
+            vec![
+                text("a"),
+                key(Key::Enter, egui::Modifiers::SHIFT),
+                text("b"),
+            ],
+        );
+
+        assert_eq!(state.composer_input, "a\nb");
+        assert!(cmd_rx.try_recv().is_err());
+    }
 }

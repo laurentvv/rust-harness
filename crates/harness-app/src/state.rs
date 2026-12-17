@@ -123,6 +123,8 @@ pub struct UiState {
 
     // Composer & Popups
     pub composer_input: String,
+    /// Keyboard input typed behind Enter in the same frame, replayed on the next one.
+    pub deferred_input: Vec<egui::Event>,
     pub collapsed_pastes: Vec<CollapsedPaste>,
     pub show_command_palette: bool,
     pub palette_query: String,
@@ -214,6 +216,7 @@ impl UiState {
             stick_to_bottom: true,
             scroll_to_bottom_requested: true,
             composer_input: String::new(),
+            deferred_input: Vec::new(),
             collapsed_pastes: Vec::new(),
             show_command_palette: false,
             palette_query: String::new(),
