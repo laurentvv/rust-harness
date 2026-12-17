@@ -140,7 +140,7 @@ impl Default for LlamaServerConfig {
             top_p: 0.95,
             top_k: 20,
             min_p: 0.0,
-            max_output_tokens: 8_192,
+            max_output_tokens: 16_384,
             auto_start: true,
             tool_call_mode: ToolCallMode::Auto,
         }

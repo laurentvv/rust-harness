@@ -297,7 +297,19 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                         } else {
                             Palette::TEXT_MUTED
                         };
-                        ui.label(RichText::new(text).size(12.0).color(col));
+                        // Raw server payloads can embed entire tool-call arguments; never
+                        // flood the chat with a wall of escaped JSON.
+                        const MAX_NOTE_CHARS: usize = 700;
+                        let shown = if text.chars().count() <= MAX_NOTE_CHARS {
+                            text.clone()
+                        } else {
+                            let head: String = text.chars().take(MAX_NOTE_CHARS).collect();
+                            format!(
+                                "{head}\n… (note tronquée, {} caractères au total)",
+                                text.chars().count()
+                            )
+                        };
+                        ui.label(RichText::new(shown).size(12.0).color(col));
                         ui.add_space(4.0);
                     }
                     _ => {}
