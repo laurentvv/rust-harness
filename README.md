@@ -12,7 +12,7 @@
 
 # rust-harness
 
-A **100% Rust, GPU-native** desktop and CLI local AI coding agent (`eframe` / `egui` 0.38 `wgpu`), purpose-built for **local-only inference** with **`llama-server`** (`llama.cpp`) and **`Qwen4-35B-A3B-Uncensored`** (GGUF MoE).
+A **100% Rust, native** desktop and CLI local AI coding agent (`eframe` / `egui` 0.38, defaulting to CPU software rendering via DX12 WARP so 100% of GPU VRAM stays dedicated to inference and the UI is immune to Vulkan TDRs; pass `--gpu` to enable hardware UI rendering), purpose-built for **local-only inference** with **`llama-server`** (`llama.cpp`) and **`Qwen4-35B-A3B-Uncensored`** (GGUF MoE).
 
 No cloud API keys, no telemetry, no Node.js, no Electron, no Python runtime, and no GitHub Actions — the entire IDE experience, agent loop, toolset, SQLite WAL store, and `llama-server` lifecycle compile into a single native binary (`rust-harness.exe`).
 
@@ -30,20 +30,21 @@ No cloud API keys, no telemetry, no Node.js, no Electron, no Python runtime, and
   - **2-Tier KV-Safe Auto-Compaction**: idle-time Tier-1 Microcompact (`idle_microcompact_mins`) keeps hot sessions at 98–100% prefix reuse (`--cache-reuse 256`), while Tier-2 Full Auto-Compact triggers at 86% context with `SurfaceOp::Replace` range preservation, `keep_recent_tokens` recent-tail retention, circuit breaker, and deterministic overflow recovery.
   - Real-time KV prefill progress bar parsed straight from `llama-server` timing logs (`prompt processing` tokens/s & %).
 - **Obsidian GPU-Native IDE (`egui` 0.38 `wgpu`)**:
-  - Multi-turn streaming timeline with collapsible `<think>` reasoning blocks, live diff cards, capped scrollable approval cards, sticky approval alert, `Ctrl+K` command palette, `@file` autocomplete, and `/` slash commands.
-  - Left sidebar (`Files` excluding build folders, branchable `Sessions`, 3-way `Checkpoints` — restore Files / Conversation / Both).
+  - Multi-turn streaming timeline with collapsible `<think>` reasoning blocks, live diff cards, capped scrollable approval cards, sticky approval alert, `Ctrl+K` command & session palette (`↑`/`↓`/`Enter`), `@file` autocomplete, and `/` slash commands.
+  - Left sidebar (async non-blocking `Files` indexer excluding build folders, branchable `Sessions`, 3-way `Checkpoints` — restore Files / Conversation / Both).
   - Right inspector (`Diffs` with cached `syntect` unified & side-by-side views, exact `llama.cpp` `Context` token breakdown with 75%/86% markers & compaction controls, live `Logs`, `/goal` `Tasks & Memory` editor).
 - **Native Rust Toolset (Zero External Dependencies)**:
   - `read_file` (line numbers, offset/limit, binary detection, SHA-256 tracking)
-  - `edit_file` (`FileTracker` CAS read-before-edit guard, canonical path locking, BOM/CRLF preservation, 8-strategy cascading matcher including Levenshtein `block_anchor`)
-  - `write_file` & `apply_patch` (`*** Begin Patch` / `*** End Patch`, atomic checkpoints)
+  - `edit_file` (`FileTracker` CAS read-before-edit guard, canonical path locking, BOM/CRLF preservation, 8-strategy cascading matcher including Levenshtein `block_anchor`, in-memory `rustfmt --edition 2024` auto-formatting on `.rs` files, exact post-format total line count reporting)
+  - `write_file` & `apply_patch` (`*** Begin Patch` / `*** End Patch`, atomic multi-file pre-validation & sorted locks, atomic checkpoints, in-memory `rustfmt` auto-formatting, exact total line count reporting)
   - `grep` & `glob` (native ripgrep stack: `ignore` + `grep-searcher` + `grep-regex` + `globset`)
-  - `shell` (PowerShell with secret-env sanitization, Win32 Job Objects, `background: true`, UTF-8 `SpillPolicy`, safe read-only allowlist including `cargo check/test`, `git status/diff`, `Get-ChildItem`, `Test-Path`, `node --check`)
-  - `git_status`, `git_diff`, `session_metadata` (todos & acceptance criteria), `skill_load`
+  - `shell` (Windows PowerShell 5.1 hardened with `$ErrorActionPreference = 'Continue'`, separate stdout/stderr capture, `NativeCommandError` diagnostics, secret-env sanitization, Win32 Job Objects, `background: true`, UTF-8 `SpillPolicy`, hardened read-only allowlist)
+  - `git_status`, `git_diff`, `session_metadata` (todos & acceptance criteria), `skill_load` (workspace `.rust-harness/skills/` + built-in skills such as `windows-powershell`), `take_screenshot` (native Win32 `PrintWindow`/GDI PNG capture of created apps rendered inline in the chat with click-to-zoom modal), `delegate_task` (orchestrator-to-worker sequential delegation into isolated fresh-context child sessions with one-shot vs. decomposition discipline)
+  - **Project-Trusted External Hooks**: configurable `pre_tool_use` / `post_tool_use` hooks in `.rust-harness/config.toml` (gated by SHA-256 project trust, with strict timeouts and secret-env scrubbing).
 - **Local Reliability & Safety Guards**:
   - Streaming `flate2` zlib repetition-loop detector
   - Mid-stream preflight abort on unread `edit_file` / `write_file`
-  - Auto-retry on malformed XML/DSML tool calls (`<!DSML!>`, `<functioncall>`) + holdback `<tool_call>` tag parser
+  - Auto-retry on malformed XML/DSML tool calls (`<!DSML!>`, `<functioncall>`), `llama-server` HTTP 500 malformed tool-call JSON exceptions, + holdback `<tool_call>` tag parser
   - Repeated `(tool, canonical_args, sha256(result))` anomaly breaker
   - Rejection of truncated `finish_reason == length` tool calls & empty-response recovery
 - **Managed `llama.cpp` Lifecycle**:
@@ -86,7 +87,7 @@ Open or switch target repositories at any time using any of these methods:
 - `Esc` — Close open modal, or interrupt active turn
 - `Ctrl + O` — Open / switch workspace directory
 - `Ctrl + K` — Open Command Palette
-- `/` commands: `/open [path]`, `/compact`, `/microcompact`, `/rewind`, `/branch [title]`, `/goal <objective>`, `/clear`, `/context`, `/memory`, `/llama`
+- `/` commands: `/open [path]`, `/compact`, `/microcompact`, `/rewind`, `/branch [title]`, `/goal <objective>`, `/review [focus]`, `/clear`, `/context`, `/memory`, `/llama`
 
 ---
 
@@ -100,6 +101,8 @@ Open or switch target repositories at any time using any of these methods:
   --cache-idle-slots --jinja --reasoning-format deepseek --reasoning auto
   --reasoning-preserve --slots --metrics -fa on --fit on --cache-reuse 256
   ```
+- **Optional speculative decoding**: set a small *Draft GGUF* in `⚙` (adds `--model-draft`).
+- **Auto-review**: optional `/review` fresh-memory session chained at the end of a `/goal` loop (`auto_review_after_goal`, toggle in `⚙` or the `/goal` dialog).
 - **UI Settings (`⚙`)**: Adjust binary/model paths, host/port, context size, KV quantization (`f16` / `q8_0` / `q4_0`), Flash Attention, VRAM profile (`--fit on`, `--cpu-moe`, `--n-cpu-moe + --moe-cache-mib`), sampling, and auto-start.
 
 ---
@@ -109,7 +112,7 @@ Open or switch target repositories at any time using any of these methods:
 Requires Rust toolchain **1.100+** (Edition 2024) on Windows.
 
 ```powershell
-# Format check, strict clippy (-D warnings), and full workspace test suite (33 tests)
+# Format check, strict clippy (-D warnings), and full workspace test suite (41 tests)
 .\scripts\check.ps1
 
 # Build optimized release binary

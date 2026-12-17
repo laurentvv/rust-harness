@@ -70,12 +70,16 @@ fn show_diffs_tab(ui: &mut egui::Ui, state: &mut UiState) {
     ui.horizontal(|ui| {
         ui.checkbox(&mut state.side_by_side_diff, "Côte-à-côte");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(d) = state.diffs.get(state.selected_diff_idx).cloned()
+            let revert_path = state
+                .diffs
+                .get(state.selected_diff_idx)
+                .map(|d| d.path.clone());
+            if let Some(path) = revert_path
                 && ui
                     .small_button(format!("{} Revert fichier", regular::ARROW_U_UP_LEFT))
                     .clicked()
             {
-                state.send_cmd(UiCommand::RevertFile { path: d.path });
+                state.send_cmd(UiCommand::RevertFile { path });
             }
         });
     });
@@ -109,15 +113,31 @@ fn show_diffs_tab(ui: &mut egui::Ui, state: &mut UiState) {
         .and_then(|e| e.to_str())
         .unwrap_or("txt");
 
+    // Populate cached side-by-side diff rows only when selection or diff_version changes.
+    if state.side_by_side_diff
+        && let (Some(before), Some(after)) = (&diff_item.before_content, &diff_item.after_content)
+    {
+        let cache_hit = state.cached_sbs_diff.as_ref().is_some_and(|(idx, ver, _)| {
+            *idx == state.selected_diff_idx && *ver == state.diff_version
+        });
+        if !cache_hit {
+            let diff = TextDiff::from_lines(before, after);
+            let rows: Vec<(ChangeTag, String)> = diff
+                .iter_all_changes()
+                .map(|c| (c.tag(), c.value().trim_end_matches(['\r', '\n']).to_owned()))
+                .collect();
+            state.cached_sbs_diff = Some((state.selected_diff_idx, state.diff_version, rows));
+        }
+    }
+
     ScrollArea::both()
         .id_salt("right_diff_scroll")
         .auto_shrink(false)
         .show(ui, |ui| {
             if state.side_by_side_diff
-                && let (Some(before), Some(after)) =
-                    (&diff_item.before_content, &diff_item.after_content)
+                && let Some((_, _, rows)) = &state.cached_sbs_diff
             {
-                render_side_by_side_diff(ui, state, before, after, ext);
+                render_side_by_side_diff(ui, &state.highlighter, rows, ext);
             } else {
                 for line in diff_item.unified_diff.lines() {
                     let bg = if line.starts_with('+') && !line.starts_with("+++") {
@@ -136,17 +156,14 @@ fn show_diffs_tab(ui: &mut egui::Ui, state: &mut UiState) {
 
 fn render_side_by_side_diff(
     ui: &mut egui::Ui,
-    state: &UiState,
-    before: &str,
-    after: &str,
+    highlighter: &crate::theme::SyntaxHighlighter,
+    rows: &[(ChangeTag, String)],
     ext: &str,
 ) {
-    let diff = TextDiff::from_lines(before, after);
     let half_w = ((ui.available_width() - 12.0) / 2.0).max(120.0);
 
-    for change in diff.iter_all_changes() {
-        let line = change.value().trim_end_matches(['\r', '\n']);
-        match change.tag() {
+    for (tag, line) in rows {
+        match tag {
             ChangeTag::Equal => {
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
@@ -155,10 +172,8 @@ fn render_side_by_side_diff(
                         |ui| {
                             ui.set_max_width(half_w);
                             ui.add(
-                                egui::Label::new(
-                                    state.highlighter.highlight_line_job(line, ext, None),
-                                )
-                                .truncate(),
+                                egui::Label::new(highlighter.highlight_line_job(line, ext, None))
+                                    .truncate(),
                             );
                         },
                     );
@@ -168,10 +183,8 @@ fn render_side_by_side_diff(
                         |ui| {
                             ui.set_max_width(half_w);
                             ui.add(
-                                egui::Label::new(
-                                    state.highlighter.highlight_line_job(line, ext, None),
-                                )
-                                .truncate(),
+                                egui::Label::new(highlighter.highlight_line_job(line, ext, None))
+                                    .truncate(),
                             );
                         },
                     );
@@ -185,7 +198,7 @@ fn render_side_by_side_diff(
                         |ui| {
                             ui.set_max_width(half_w);
                             ui.add(
-                                egui::Label::new(state.highlighter.highlight_line_job(
+                                egui::Label::new(highlighter.highlight_line_job(
                                     line,
                                     ext,
                                     Some(Palette::DANGER_BG),
@@ -206,7 +219,7 @@ fn render_side_by_side_diff(
                         |ui| {
                             ui.set_max_width(half_w);
                             ui.add(
-                                egui::Label::new(state.highlighter.highlight_line_job(
+                                egui::Label::new(highlighter.highlight_line_job(
                                     line,
                                     ext,
                                     Some(Palette::SUCCESS_BG),
@@ -333,39 +346,39 @@ fn show_context_tab(ui: &mut egui::Ui, state: &mut UiState) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Microcompact :").size(11.5).color(Palette::WARNING));
                 let mut m_pct = state.config.context.microcompact_threshold_pct;
-                if ui
-                    .add(egui::Slider::new(&mut m_pct, 40..=90).suffix("%"))
-                    .changed()
-                {
+                let resp = ui.add(egui::Slider::new(&mut m_pct, 40..=90).suffix("%"));
+                if resp.changed() {
                     state.config.context.microcompact_threshold_pct = m_pct;
                     if state.config.context.auto_compact_threshold_pct <= m_pct {
                         state.config.context.auto_compact_threshold_pct = (m_pct + 5).min(96);
                     }
+                }
+                if resp.drag_stopped() || resp.lost_focus() {
                     changed = true;
                 }
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Auto-Compact :").size(11.5).color(Palette::DANGER));
                 let mut a_pct = state.config.context.auto_compact_threshold_pct;
-                if ui
-                    .add(egui::Slider::new(&mut a_pct, 50..=96).suffix("%"))
-                    .changed()
-                {
+                let resp = ui.add(egui::Slider::new(&mut a_pct, 50..=96).suffix("%"));
+                if resp.changed() {
                     state.config.context.auto_compact_threshold_pct = a_pct;
                     if state.config.context.microcompact_threshold_pct >= a_pct {
                         state.config.context.microcompact_threshold_pct = a_pct.saturating_sub(5);
                     }
+                }
+                if resp.drag_stopped() || resp.lost_focus() {
                     changed = true;
                 }
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Garder récent :").size(11.5).color(Palette::TEXT_MUTED));
                 let mut keep_tok = state.config.context.keep_recent_tokens as u32;
-                if ui
-                    .add(egui::Slider::new(&mut keep_tok, 1_000..=16_000).suffix(" tok"))
-                    .changed()
-                {
+                let resp = ui.add(egui::Slider::new(&mut keep_tok, 1_000..=16_000).suffix(" tok"));
+                if resp.changed() {
                     state.config.context.keep_recent_tokens = keep_tok as usize;
+                }
+                if resp.drag_stopped() || resp.lost_focus() {
                     changed = true;
                 }
             });

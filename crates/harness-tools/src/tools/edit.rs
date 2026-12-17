@@ -73,7 +73,7 @@ impl Tool for EditFileTool {
             let original_bytes = tokio::fs::read(&resolved)
                 .await
                 .with_context(|| format!("failed to read {}", resolved.display()))?;
-            let (_, _, before_lf) = decode_preserve_format(&original_bytes)?;
+            let (has_bom, uses_crlf, before_lf) = decode_preserve_format(&original_bytes)?;
 
             let rel_display = resolved
                 .strip_prefix(&ctx.workspace)
@@ -82,10 +82,15 @@ impl Tool for EditFileTool {
                 .into_owned();
 
             let applied = apply_edits_bytes(&original_bytes, &ops, replace_all, &rel_display)?;
-            tokio::fs::write(&resolved, &applied.updated_bytes)
+            let final_lf = maybe_format_rust_source(&resolved, &applied.updated_text_lf).await;
+            let final_bytes = encode_preserve_format(has_bom, uses_crlf, &final_lf);
+            let (unified_diff, added_lines, removed_lines) =
+                build_unified_diff(&before_lf, &final_lf, &rel_display);
+
+            tokio::fs::write(&resolved, &final_bytes)
                 .await
                 .with_context(|| format!("failed to write {}", resolved.display()))?;
-            ctx.tracker.observe_bytes(&resolved, &applied.updated_bytes);
+            ctx.tracker.observe_bytes(&resolved, &final_bytes);
 
             if let Some(sink) = &ctx.checkpoint_sink {
                 let _ = sink.record_file_change(
@@ -93,22 +98,24 @@ impl Tool for EditFileTool {
                     &resolved,
                     true,
                     Some(&before_lf),
-                    Some(&applied.updated_text_lf),
+                    Some(&final_lf),
                 );
             }
 
+            let total_lines = final_lf.lines().count();
             let strats: Vec<&str> = applied.strategies.iter().map(|s| s.as_str()).collect();
             let summary = format!(
-                "Edited {} (+{} / -{} lines, match: {})\n\n{}",
+                "Edited {} (+{} / -{} lines, {} total lines, match: {})\n\n{}",
                 rel_display,
-                applied.added_lines,
-                applied.removed_lines,
+                added_lines,
+                removed_lines,
+                total_lines,
                 strats.join(", "),
-                applied.unified_diff
+                unified_diff
             );
             let spill = ctx.spill.apply("edit_file", &summary)?;
             let mut out = ToolOutput::ok(spill.inline_text);
-            out.diff_preview = Some(applied.unified_diff);
+            out.diff_preview = Some(unified_diff);
             out.spill_path = spill.spill_path;
             out.files_touched.push(resolved);
             Ok(out)
@@ -118,6 +125,53 @@ impl Tool for EditFileTool {
 
 /// Compatibility shim handling `edits` arrays, stringified JSON `edits`, single objects,
 /// or top-level `old_string`/`new_string` (ported from `pi` `prepareEditArguments`).
+/// Formats valid `.rs` files in-memory via `rustfmt --edition 2024` before disk write and `FileTracker`
+/// observation so formatting is guaranteed clean, CAS hashes never go stale, and reported line counts
+/// reflect the true `rustfmt` layout. Falls back unchanged on syntax errors or missing `rustfmt`.
+async fn maybe_format_rust_source(path: &std::path::Path, lf_text: &str) -> String {
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+    {
+        return lf_text.to_owned();
+    }
+
+    let mut cmd = tokio::process::Command::new("rustfmt");
+    cmd.args(["--edition", "2024", "--emit", "stdout", "--color", "never"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return lf_text.to_owned();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        if stdin.write_all(lf_text.as_bytes()).await.is_err() {
+            return lf_text.to_owned();
+        }
+    }
+    let Ok(Ok(out)) =
+        tokio::time::timeout(std::time::Duration::from_secs(3), child.wait_with_output()).await
+    else {
+        return lf_text.to_owned();
+    };
+    if out.status.success()
+        && !out.stdout.is_empty()
+        && let Ok(formatted) = String::from_utf8(out.stdout)
+    {
+        return formatted.replace("\r\n", "\n");
+    }
+    lf_text.to_owned()
+}
+
 fn parse_edit_ops(args: &Value) -> Result<Vec<EditOp>> {
     if let Some(edits_val) = args.get("edits") {
         let parsed_val = if let Some(s) = edits_val.as_str() {
@@ -215,7 +269,8 @@ impl Tool for WriteFileTool {
                     .with_context(|| format!("failed to create parent dir {}", parent.display()))?;
             }
 
-            let new_lf = content.replace("\r\n", "\n");
+            let raw_lf = content.replace("\r\n", "\n");
+            let new_lf = maybe_format_rust_source(&resolved, &raw_lf).await;
             let bytes = encode_preserve_format(has_bom, uses_crlf, &new_lf);
             tokio::fs::write(&resolved, &bytes)
                 .await
@@ -241,12 +296,14 @@ impl Tool for WriteFileTool {
                 );
             }
 
+            let total_lines = new_lf.lines().count();
             let mut out = ToolOutput::ok(format!(
-                "{} {} (+{} / -{} lines)",
+                "{} {} (+{} / -{} lines, {} total lines)",
                 if existed { "Overwrote" } else { "Created" },
                 rel_display,
                 added,
-                removed
+                removed,
+                total_lines
             ));
             out.diff_preview = Some(unified_diff);
             out.files_touched.push(resolved);
@@ -307,44 +364,164 @@ impl Tool for ApplyPatchTool {
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("missing required parameter `patch`"))?;
             let actions = parse_structured_patch(patch_text)?;
-            let mut summary_lines = Vec::new();
-            let mut combined_diff = String::new();
-            let mut touched: Vec<PathBuf> = Vec::new();
 
+            // Phase 0: Resolve all paths and acquire per-file locks in sorted canonical order (deadlock-free).
+            let mut resolved_actions: Vec<(PathBuf, PatchAction)> =
+                Vec::with_capacity(actions.len());
+            let mut unique_keys = std::collections::BTreeMap::<PathBuf, PathBuf>::new();
             for action in actions {
+                let raw_path = match &action {
+                    PatchAction::Add { path, .. }
+                    | PatchAction::Delete { path }
+                    | PatchAction::Update { path, .. } => path.as_str(),
+                };
+                let resolved = resolve_workspace_path(&ctx.workspace, raw_path)?;
+                let key = crate::tracker::canonical_key(&resolved);
+                if unique_keys.contains_key(&key) {
+                    bail!(
+                        "Patch contains multiple actions targeting the same file '{raw_path}'; combine them into one block."
+                    );
+                }
+                unique_keys.insert(key, resolved.clone());
+                resolved_actions.push((resolved, action));
+            }
+            let locks: Vec<std::sync::Arc<tokio::sync::Mutex<()>>> = unique_keys
+                .values()
+                .map(|p| ctx.tracker.lock_for(p))
+                .collect();
+            let mut _guards = Vec::with_capacity(locks.len());
+            for l in &locks {
+                _guards.push(l.lock().await);
+            }
+
+            // Phase 1: Validate all CAS guards, read originals, and compute all edits in memory.
+            // If any file or hunk fails, zero files are mutated on disk.
+            enum PreparedPatch {
+                Write {
+                    resolved: PathBuf,
+                    existed_before: bool,
+                    before_lf: Option<String>,
+                    after_lf: String,
+                    encoded: Vec<u8>,
+                    diff: String,
+                    summary: String,
+                    label: String,
+                },
+                Delete {
+                    path: String,
+                    resolved: PathBuf,
+                    before_lf: String,
+                },
+            }
+
+            let mut prepared: Vec<PreparedPatch> = Vec::with_capacity(resolved_actions.len());
+            for (resolved, action) in resolved_actions {
                 match action {
                     PatchAction::Add { path, content } => {
-                        let resolved = resolve_workspace_path(&ctx.workspace, &path)?;
-                        let lock = ctx.tracker.lock_for(&resolved);
-                        let _guard = lock.lock().await;
+                        let existed_before = resolved.exists();
                         ctx.tracker.validate_for_write(&resolved)?;
-                        if let Some(parent) = resolved.parent() {
-                            tokio::fs::create_dir_all(parent).await?;
-                        }
-                        let lf = content.replace("\r\n", "\n");
-                        tokio::fs::write(&resolved, lf.as_bytes()).await?;
-                        ctx.tracker.observe_bytes(&resolved, lf.as_bytes());
-                        let (diff, added, _) = build_unified_diff("", &lf, &path);
-                        combined_diff.push_str(&diff);
-                        if let Some(sink) = &ctx.checkpoint_sink {
-                            let _ = sink.record_file_change(
-                                &format!("apply_patch add {path}"),
-                                &resolved,
-                                false,
-                                None,
-                                Some(&lf),
-                            );
-                        }
-                        summary_lines.push(format!("A {path} (+{added})"));
-                        touched.push(resolved);
+                        let (had_bom, had_crlf, before_lf) = if existed_before {
+                            let existing = tokio::fs::read(&resolved).await?;
+                            let (bom, crlf, text) = decode_preserve_format(&existing)?;
+                            (bom, crlf, Some(text))
+                        } else {
+                            (false, false, None)
+                        };
+                        let raw_lf = content.replace("\r\n", "\n");
+                        let lf = maybe_format_rust_source(&resolved, &raw_lf).await;
+                        let total_lines = lf.lines().count();
+                        let encoded = encode_preserve_format(had_bom, had_crlf, &lf);
+                        let (diff, added, _) =
+                            build_unified_diff(before_lf.as_deref().unwrap_or(""), &lf, &path);
+                        prepared.push(PreparedPatch::Write {
+                            summary: format!("A {path} (+{added}, {total_lines} total lines)"),
+                            label: format!("apply_patch add {path}"),
+                            resolved,
+                            existed_before,
+                            before_lf,
+                            after_lf: lf,
+                            encoded,
+                            diff,
+                        });
                     }
                     PatchAction::Delete { path } => {
-                        let resolved = resolve_workspace_path(&ctx.workspace, &path)?;
-                        let lock = ctx.tracker.lock_for(&resolved);
-                        let _guard = lock.lock().await;
                         ctx.tracker.validate_for_edit(&resolved)?;
                         let bytes = tokio::fs::read(&resolved).await?;
                         let (_, _, before_lf) = decode_preserve_format(&bytes)?;
+                        prepared.push(PreparedPatch::Delete {
+                            path,
+                            resolved,
+                            before_lf,
+                        });
+                    }
+                    PatchAction::Update { path, hunks } => {
+                        ctx.tracker.validate_for_edit(&resolved)?;
+                        let orig_bytes = tokio::fs::read(&resolved).await?;
+                        let (had_bom, had_crlf, before_lf) = decode_preserve_format(&orig_bytes)?;
+                        let ops = hunks_to_edit_ops(&hunks)?;
+                        let applied = apply_edits_bytes(&orig_bytes, &ops, false, &path)?;
+                        let final_lf =
+                            maybe_format_rust_source(&resolved, &applied.updated_text_lf).await;
+                        let final_bytes = encode_preserve_format(had_bom, had_crlf, &final_lf);
+                        let (diff, added_lines, removed_lines) =
+                            build_unified_diff(&before_lf, &final_lf, &path);
+                        let total_lines = final_lf.lines().count();
+                        prepared.push(PreparedPatch::Write {
+                            summary: format!(
+                                "M {path} (+{added_lines} / -{removed_lines}, {total_lines} total lines)"
+                            ),
+                            label: format!("apply_patch update {path}"),
+                            resolved,
+                            existed_before: true,
+                            before_lf: Some(before_lf),
+                            after_lf: final_lf,
+                            encoded: final_bytes,
+                            diff,
+                        });
+                    }
+                }
+            }
+
+            // Phase 2: Commit all validated changes to disk and record checkpoints.
+            let mut summary_lines = Vec::with_capacity(prepared.len());
+            let mut combined_diff = String::new();
+            let mut touched: Vec<PathBuf> = Vec::with_capacity(prepared.len());
+
+            for item in prepared {
+                match item {
+                    PreparedPatch::Write {
+                        resolved,
+                        existed_before,
+                        before_lf,
+                        after_lf,
+                        encoded,
+                        diff,
+                        summary,
+                        label,
+                    } => {
+                        if let Some(parent) = resolved.parent() {
+                            tokio::fs::create_dir_all(parent).await?;
+                        }
+                        tokio::fs::write(&resolved, &encoded).await?;
+                        ctx.tracker.observe_bytes(&resolved, &encoded);
+                        combined_diff.push_str(&diff);
+                        if let Some(sink) = &ctx.checkpoint_sink {
+                            let _ = sink.record_file_change(
+                                &label,
+                                &resolved,
+                                existed_before,
+                                before_lf.as_deref(),
+                                Some(&after_lf),
+                            );
+                        }
+                        summary_lines.push(summary);
+                        touched.push(resolved);
+                    }
+                    PreparedPatch::Delete {
+                        path,
+                        resolved,
+                        before_lf,
+                    } => {
                         tokio::fs::remove_file(&resolved).await?;
                         ctx.tracker.observe_absent(&resolved);
                         if let Some(sink) = &ctx.checkpoint_sink {
@@ -359,42 +536,18 @@ impl Tool for ApplyPatchTool {
                         summary_lines.push(format!("D {path}"));
                         touched.push(resolved);
                     }
-                    PatchAction::Update { path, hunks } => {
-                        let resolved = resolve_workspace_path(&ctx.workspace, &path)?;
-                        let lock = ctx.tracker.lock_for(&resolved);
-                        let _guard = lock.lock().await;
-                        ctx.tracker.validate_for_edit(&resolved)?;
-                        let orig_bytes = tokio::fs::read(&resolved).await?;
-                        let (_, _, before_lf) = decode_preserve_format(&orig_bytes)?;
-                        let ops = hunks_to_edit_ops(&hunks)?;
-                        let applied = apply_edits_bytes(&orig_bytes, &ops, false, &path)?;
-                        tokio::fs::write(&resolved, &applied.updated_bytes).await?;
-                        ctx.tracker.observe_bytes(&resolved, &applied.updated_bytes);
-                        combined_diff.push_str(&applied.unified_diff);
-                        if let Some(sink) = &ctx.checkpoint_sink {
-                            let _ = sink.record_file_change(
-                                &format!("apply_patch update {path}"),
-                                &resolved,
-                                true,
-                                Some(&before_lf),
-                                Some(&applied.updated_text_lf),
-                            );
-                        }
-                        summary_lines.push(format!(
-                            "M {path} (+{} / -{})",
-                            applied.added_lines, applied.removed_lines
-                        ));
-                        touched.push(resolved);
-                    }
                 }
             }
 
-            let mut out = ToolOutput::ok(format!(
+            let body = format!(
                 "Patch applied:\n{}\n\n{}",
                 summary_lines.join("\n"),
                 combined_diff
-            ));
+            );
+            let spill = ctx.spill.apply("apply_patch", &body)?;
+            let mut out = ToolOutput::ok(spill.inline_text);
             out.diff_preview = Some(combined_diff);
+            out.spill_path = spill.spill_path;
             out.files_touched = touched;
             Ok(out)
         })
@@ -449,6 +602,9 @@ fn parse_structured_patch(text: &str) -> Result<Vec<PatchAction>> {
                     }
                 } else if l.starts_with(' ') || l.starts_with('+') || l.starts_with('-') {
                     current_hunk.push(l.to_owned());
+                } else if l.is_empty() && !current_hunk.is_empty() {
+                    // Preserve blank context lines whose trailing space was stripped.
+                    current_hunk.push(" ".to_owned());
                 }
                 i += 1;
             }
@@ -568,8 +724,113 @@ mod tests {
         r1.unwrap();
         r2.unwrap();
         let final_text = std::fs::read_to_string(&file).unwrap();
-        assert!(final_text.contains("fn one() { 1 }"));
-        assert!(final_text.contains("fn two() { 2 }"));
+        assert!(final_text.contains("fn one()") && final_text.contains('1'));
+        assert!(final_text.contains("fn two()") && final_text.contains('2'));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_is_atomic_on_second_file_failure() {
+        use crate::spill::SpillPolicy;
+        use crate::tools::read::ReadFileTool;
+        use crate::tools::shell::BackgroundJobManager;
+        use crate::tracker::FileTracker;
+        use std::sync::Arc;
+
+        let ws = std::env::temp_dir().join(format!("rh_patch_atomic_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let f1 = ws.join("a.rs");
+        let f2 = ws.join("b.rs");
+        std::fs::write(&f1, "fn a() { 1 }\n").unwrap();
+        std::fs::write(&f2, "fn b() { 2 }\n").unwrap();
+
+        let ctx = ToolContext {
+            workspace: ws.clone(),
+            tracker: Arc::new(FileTracker::new()),
+            spill: SpillPolicy::new(&ws, 16_000),
+            bg_jobs: Arc::new(BackgroundJobManager::new()),
+            checkpoint_sink: None,
+            metadata_sink: None,
+        };
+
+        ReadFileTool
+            .execute(json!({"path": "a.rs"}), &ctx)
+            .await
+            .unwrap();
+        ReadFileTool
+            .execute(json!({"path": "b.rs"}), &ctx)
+            .await
+            .unwrap();
+
+        // Action #1 is valid, Action #2 has a non-matching hunk -> Action #1 must NOT be written.
+        let bad_patch = "*** Begin Patch\n\
+*** Update File: a.rs\n\
+@@\n\
+-fn a() { 1 }\n\
++fn a() { 99 }\n\
+*** Update File: b.rs\n\
+@@\n\
+-fn nonexistent() {}\n\
++fn b() { 88 }\n\
+*** End Patch";
+
+        let res = ApplyPatchTool
+            .execute(json!({"patch": bad_patch}), &ctx)
+            .await;
+        assert!(res.is_err());
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "fn a() { 1 }\n");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "fn b() { 2 }\n");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn write_and_edit_report_total_line_counts() {
+        use crate::spill::SpillPolicy;
+        use crate::tools::BackgroundJobManager;
+        use crate::tracker::FileTracker;
+        use std::sync::Arc;
+
+        let ws = std::env::temp_dir().join(format!("rh_line_count_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = ToolContext {
+            workspace: ws.clone(),
+            tracker: Arc::new(FileTracker::new()),
+            spill: SpillPolicy::new(&ws, 16_000),
+            bg_jobs: Arc::new(BackgroundJobManager::new()),
+            checkpoint_sink: None,
+            metadata_sink: None,
+        };
+
+        let w = WriteFileTool
+            .execute(json!({"path": "demo.rs", "content": "a\nb\nc\n"}), &ctx)
+            .await
+            .unwrap();
+        assert!(w.ok);
+        assert!(w.content.contains("3 total lines"), "got: {}", w.content);
+
+        let e = EditFileTool
+            .execute(
+                json!({"path": "demo.rs", "old_string": "b\n", "new_string": "b1\nb2\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(e.ok);
+        assert!(e.content.contains("4 total lines"), "got: {}", e.content);
+
+        let r = WriteFileTool
+            .execute(
+                json!({"path": "valid.rs", "content": "pub fn add(a:i32,b:i32)->i32{a+b}"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(r.ok);
+        assert!(r.content.contains("3 total lines"), "got: {}", r.content);
+        let disk = std::fs::read_to_string(ws.join("valid.rs")).unwrap();
+        assert_eq!(disk, "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n");
 
         let _ = std::fs::remove_dir_all(&ws);
     }

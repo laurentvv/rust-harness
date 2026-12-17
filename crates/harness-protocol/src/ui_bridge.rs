@@ -63,6 +63,10 @@ pub enum UiCommand {
         max_rounds: u32,
     },
     StopGoal,
+    /// Creates a brand-new isolated review session (fresh context/memory) and runs an automated code review.
+    RunCodeReview {
+        focus: Option<String>,
+    },
     KillBackgroundJob {
         job_id: String,
     },
@@ -109,6 +113,8 @@ pub enum AgentUpdate {
         fingerprint: String,
     },
     ConfigSynced(AppConfig),
+    /// Live status banner while a delegated child subagent is executing (`None` when idle).
+    SubagentProgress(Option<String>),
     Toast {
         message: String,
         is_error: bool,

@@ -38,7 +38,7 @@ impl MemoryStore {
     pub fn save_memory_md(&self, content: &str) -> Result<()> {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("failed to create {}", self.dir.display()))?;
-        std::fs::write(self.memory_md_path(), content)
+        atomic_write(&self.memory_md_path(), content.as_bytes())
             .with_context(|| format!("failed to write {}", self.memory_md_path().display()))
     }
 
@@ -47,7 +47,16 @@ impl MemoryStore {
         let json_path = self.dir.join("lessons.json");
         let mut entries: Vec<MemoryEntry> = if json_path.exists() {
             let raw = std::fs::read_to_string(&json_path)?;
-            serde_json::from_str(&raw).unwrap_or_default()
+            if raw.trim().is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(&raw).with_context(|| {
+                    format!(
+                        "failed to parse {} (refusing to overwrite corrupted lessons)",
+                        json_path.display()
+                    )
+                })?
+            }
         } else {
             Vec::new()
         };
@@ -56,7 +65,8 @@ impl MemoryStore {
             .any(|e| e.cue == entry.cue && e.lesson == entry.lesson)
         {
             entries.push(entry.clone());
-            std::fs::write(&json_path, serde_json::to_string_pretty(&entries)?)?;
+            let json = serde_json::to_string_pretty(&entries)?;
+            atomic_write(&json_path, json.as_bytes())?;
             let mut md = self.load_memory_md();
             if !md.ends_with('\n') {
                 md.push('\n');
@@ -69,4 +79,20 @@ impl MemoryStore {
         }
         Ok(())
     }
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        // On Windows, rename fails if target exists; remove-and-rename fallback.
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)?;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    }
+    Ok(())
 }

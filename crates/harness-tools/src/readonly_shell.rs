@@ -29,9 +29,13 @@ pub fn is_readonly_shell_command(command: &str) -> bool {
 
     match base {
         "ls" | "dir" | "pwd" | "get-location" | "get-childitem" | "test-path" | "cat" | "type"
-        | "get-content" | "head" | "tail" | "wc" | "which" | "where" | "where.exe" | "findstr"
-        | "select-string" | "rustc" => !tokens.iter().any(|t| *t == "-i" || *t == "--in-place"),
-        "node" => tokens.get(1).copied() == Some("--check") && tokens.len() >= 3,
+        | "get-content" | "head" | "tail" | "wc" | "which" | "where.exe" | "findstr"
+        | "select-string" => !tokens.iter().any(|t| *t == "-i" || *t == "--in-place"),
+        "node" => {
+            tokens.get(1).copied() == Some("--check")
+                && tokens.len() == 3
+                && tokens.get(2).is_some_and(|arg| !arg.starts_with('-'))
+        }
         "cargo" => {
             matches!(
                 tokens.get(1).copied(),
@@ -40,9 +44,21 @@ pub fn is_readonly_shell_command(command: &str) -> bool {
         }
         "git" => match tokens.get(1).copied() {
             Some("status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "blame") => {
-                !tokens
-                    .iter()
-                    .any(|t| *t == "-c" || *t == "--exec" || *t == "--upload-pack")
+                !tokens.iter().skip(2).any(|t| {
+                    *t == "-c"
+                        || t.starts_with("-c")
+                        || *t == "--exec"
+                        || t.starts_with("--exec=")
+                        || *t == "--upload-pack"
+                        || t.starts_with("--upload-pack=")
+                        || *t == "--output"
+                        || t.starts_with("--output=")
+                        || *t == "--config-env"
+                        || t.starts_with("--config-env=")
+                        || *t == "--ext-diff"
+                        || *t == "--no-index"
+                        || *t == "--textconv"
+                })
             }
             Some("branch") => {
                 tokens.len() == 2
@@ -70,23 +86,34 @@ fn contains_unsafe_shell_operator(cmd: &str) -> bool {
             in_single = !in_single;
         } else if b == b'"' && !in_single {
             in_double = !in_double;
-        } else if !in_single && !in_double {
-            if matches!(b, b'>' | b'<' | b';' | b'`' | b'\n' | b'\r') {
+        } else if in_double {
+            // PowerShell evaluates $(...) subexpressions, variables, and backtick escapes inside double quotes.
+            if matches!(b, b'$' | b'`' | b'\n' | b'\r') {
                 return true;
             }
-            if b == b'&' {
-                return true;
-            }
-            if b == b'|' {
-                return true;
-            }
-            if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                return true;
-            }
+        } else if !in_single
+            && matches!(
+                b,
+                b'>' | b'<'
+                    | b';'
+                    | b'`'
+                    | b'\n'
+                    | b'\r'
+                    | b'&'
+                    | b'|'
+                    | b'('
+                    | b')'
+                    | b'{'
+                    | b'}'
+                    | b'@'
+                    | b'$'
+            )
+        {
+            return true;
         }
         i += 1;
     }
-    false
+    in_single || in_double
 }
 
 #[cfg(test)]
@@ -102,9 +129,25 @@ mod tests {
         assert!(is_readonly_shell_command("Test-Path index.html"));
         assert!(is_readonly_shell_command("node --check app.js"));
         assert!(!is_readonly_shell_command("node -e \"evil()\""));
+        assert!(!is_readonly_shell_command(
+            "node --check -r ./evil.js app.js"
+        ));
         assert!(!is_readonly_shell_command("git checkout -b foo"));
+        assert!(!is_readonly_shell_command("git diff --output=evil.txt"));
+        assert!(!is_readonly_shell_command(
+            "git diff --no-index /dev/null secret.txt"
+        ));
         assert!(!is_readonly_shell_command("cargo fmt"));
         assert!(!is_readonly_shell_command("echo hi > out.txt"));
         assert!(!is_readonly_shell_command("ls; rm -rf tmp"));
+        // PowerShell injection bypasses must be rejected.
+        assert!(!is_readonly_shell_command("ls \"$(Start-Process calc)\""));
+        assert!(!is_readonly_shell_command("ls (Start-Process calc)"));
+        assert!(!is_readonly_shell_command(
+            "ls @(Remove-Item -Force foo.txt)"
+        ));
+        assert!(!is_readonly_shell_command("where { Start-Process calc }"));
+        assert!(!is_readonly_shell_command("rustc -o evil.exe main.rs"));
+        assert!(!is_readonly_shell_command("ls \"unclosed"));
     }
 }

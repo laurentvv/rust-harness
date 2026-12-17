@@ -45,6 +45,13 @@ pub fn build_server_args(cfg: &LlamaServerConfig) -> Vec<String> {
         "256".to_owned(),
     ];
 
+    if let Some(draft) = &cfg.draft_model_path
+        && !draft.as_os_str().is_empty()
+    {
+        args.push("--model-draft".to_owned());
+        args.push(draft.to_string_lossy().into_owned());
+    }
+
     if cfg.flash_attn {
         args.push("-fa".to_owned());
         args.push("on".to_owned());
@@ -194,7 +201,9 @@ impl LlamaManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(parent) = cfg.executable.parent() {
+        if let Some(parent) = cfg.executable.parent()
+            && !parent.as_os_str().is_empty()
+        {
             cmd.current_dir(parent);
         }
         #[cfg(windows)]
@@ -203,11 +212,27 @@ impl LlamaManager {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn {}", cfg.executable.display()))?;
+        // Create Job Object before spawning so a failure cannot leak an unmanaged child.
+        let job = match KillOnCloseJob::new() {
+            Ok(j) => j,
+            Err(e) => {
+                let msg = format!("Failed to create Win32 Job Object: {e}");
+                *self.state.lock() = LlamaServerState::Error(msg.clone());
+                return Err(e);
+            }
+        };
 
-        let job = KillOnCloseJob::new()?;
+        let mut child = match cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn {}", cfg.executable.display()))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                *self.state.lock() = LlamaServerState::Error(e.to_string());
+                return Err(e);
+            }
+        };
+
         if let Some(pid) = child.id()
             && let Err(e) = job.assign_pid(pid)
         {
@@ -217,10 +242,20 @@ impl LlamaManager {
         if let Some(stdout) = child.stdout.take() {
             let tx_out = log_tx.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(tx) = &tx_out {
-                        let _ = tx.send(line);
+                let mut reader = BufReader::new(stdout);
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Some(tx) = &tx_out {
+                                let line = String::from_utf8_lossy(&buf)
+                                    .trim_end_matches(['\r', '\n'])
+                                    .to_owned();
+                                let _ = tx.send(line);
+                            }
+                        }
                     }
                 }
             });
@@ -228,10 +263,20 @@ impl LlamaManager {
         if let Some(stderr) = child.stderr.take() {
             let tx_err = log_tx.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(tx) = &tx_err {
-                        let _ = tx.send(line);
+                let mut reader = BufReader::new(stderr);
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Some(tx) = &tx_err {
+                                let line = String::from_utf8_lossy(&buf)
+                                    .trim_end_matches(['\r', '\n'])
+                                    .to_owned();
+                                let _ = tx.send(line);
+                            }
+                        }
                     }
                 }
             });
@@ -255,14 +300,17 @@ impl LlamaManager {
                 return Ok(props);
             }
 
-            let exited = {
+            let (stopped_externally, exited) = {
                 let mut guard = self.child.lock();
                 if let Some(managed) = guard.as_mut() {
-                    managed.child.try_wait().ok().flatten()
+                    (false, managed.child.try_wait().ok().flatten())
                 } else {
-                    None
+                    (true, None)
                 }
             };
+            if stopped_externally {
+                bail!("llama-server startup cancelled (stopped externally)");
+            }
             if let Some(status) = exited {
                 *self.child.lock() = None;
                 let msg = format!("llama-server exited early with status {status}");
@@ -331,6 +379,15 @@ mod tests {
             partial_args
                 .windows(2)
                 .any(|w| w == ["--moe-cache-mib", "4096"])
+        );
+        assert!(!partial_args.contains(&"--model-draft".to_owned()));
+
+        cfg.draft_model_path = Some(std::path::PathBuf::from(r"D:\Models\draft.gguf"));
+        let draft_args = build_server_args(&cfg);
+        assert!(
+            draft_args
+                .windows(2)
+                .any(|w| w == ["--model-draft", r"D:\Models\draft.gguf"])
         );
     }
 }

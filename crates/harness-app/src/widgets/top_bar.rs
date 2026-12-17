@@ -79,7 +79,9 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                             );
                             let enter =
                                 te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if ui.button("Ouvrir").clicked() || enter {
+                            if (ui.button("Ouvrir").clicked() || enter)
+                                && !state.workspace_path_input.trim().is_empty()
+                            {
                                 let p = std::path::PathBuf::from(state.workspace_path_input.trim());
                                 state.send_cmd(UiCommand::OpenWorkspace(p));
                                 egui::Popup::close_all(ui.ctx());
@@ -300,7 +302,12 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                         state.metrics.gen_tok_s,
                     );
 
-                    let kv_pct = (state.metrics.kv_cache_hit_ratio * 100.0).round() as u32;
+                    let kv_ratio = if state.metrics.kv_cache_hit_ratio.is_finite() {
+                        state.metrics.kv_cache_hit_ratio.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let kv_pct = (kv_ratio * 100.0).round() as u32;
                     let (kv_fg, kv_bg) = if kv_pct >= 75 {
                         (Palette::SUCCESS, Palette::SUCCESS_BG)
                     } else if kv_pct >= 35 {
@@ -392,8 +399,8 @@ fn draw_context_gauge(
             }
         );
         ui.label(RichText::new(label).size(11.5).color(Palette::TEXT_MUTED))
-            .on_hover_text(tip);
-        let _ = resp;
+            .on_hover_text(&tip);
+        resp.on_hover_text(tip);
     });
 }
 
@@ -404,15 +411,24 @@ fn draw_tps_sparkline(ui: &mut egui::Ui, history: &[f32], current_tps: f32) {
         let p = ui.painter();
         p.rect_filled(rect, 3.0, Palette::CANVAS);
         if history.len() >= 2 {
-            let max_v = history.iter().copied().fold(10.0f32, f32::max);
+            let max_v = history
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .fold(10.0f32, f32::max);
             let pts: Vec<egui::Pos2> = history
                 .iter()
                 .enumerate()
                 .map(|(i, &v)| {
+                    let safe_v = if v.is_finite() {
+                        v.clamp(0.0, max_v)
+                    } else {
+                        0.0
+                    };
                     let x = rect.left()
                         + 2.0
                         + (i as f32 / (history.len() - 1) as f32) * (rect.width() - 4.0);
-                    let y = rect.bottom() - 2.0 - (v / max_v) * (rect.height() - 4.0);
+                    let y = rect.bottom() - 2.0 - (safe_v / max_v) * (rect.height() - 4.0);
                     pos2(x, y)
                 })
                 .collect();

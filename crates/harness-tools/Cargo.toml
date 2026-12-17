@@ -14,6 +14,7 @@ grep-searcher.workspace = true
 harness-llama.workspace = true
 harness-protocol.workspace = true
 ignore.workspace = true
+image.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 serde.workspace = true

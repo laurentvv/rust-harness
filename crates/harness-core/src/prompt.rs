@@ -88,9 +88,11 @@ pub fn assemble_system_prompt(
          <rules>\n\
          1. Read files with `read_file` before calling `edit_file`, `write_file`, or `apply_patch`.\n\
          2. Prefer targeted `grep` / `glob` / `read_file` over blind shell dumps; batch independent read-only calls together.\n\
-         3. Keep edits minimal and idiomatic; verify changes with `cargo check` / `cargo test` or relevant checks via `shell`.\n\
+         3. Keep edits minimal and idiomatic (`write_file`/`edit_file` auto-format `.rs` files with `rustfmt` and report exact post-format `total lines`; filter `f64::is_finite()` when parsing floats; support intuitive CLI args such as column header name or 1-based index). For Rust/Cargo projects, verify with `cargo test` and `cargo clippy --all-targets -- -D warnings` (never run bare `rustc` inside a Cargo project). Before concluding, ensure no temporary test files remain (`git_status`). Note: `shell` runs Windows PowerShell 5.1 (use `;`, never `&&`/`||`, never append `2>&1`, use `` `n `` not `\n`; call `skill_load(name=\"windows-powershell\")` when needed).\n\
          4. Never fabricate file paths, symbol names, or command outputs; report only directly observed results.\n\
          5. When solving multi-step work, update `session_metadata` todos cleanly and give concise, technical replies.\n\
+         6. When you create or modify a GUI/visual/web application, launch it briefly (e.g. via `shell` with `background: true`), capture a screenshot of its window with `take_screenshot(window_title=...)` so the user sees the result inline in the chat, and stop the background process if appropriate.\n\
+         7. Task decomposition (`One-Shot` vs `delegate_task`): handle 1-2 file fixes, small scripts, or tightly coupled edits directly in one shot (never over-decompose). Use `delegate_task` (isolated fresh-context child session) ONLY for >=3-file multi-module features (distinct file ownership per task), bulky read-only exploration (`read_only: true`), or isolated verification; pass self-contained briefs with explicit `files` and `verify_command`. For multi-module Rust projects, scaffold `Cargo.toml` + `src/lib.rs` (with module stubs) first so every subagent verifies cleanly with `cargo test`. In `<think>`, plan architecture, module boundaries, and API contracts concisely — never draft full file bodies verbatim inside `<think>` before writing them in tool arguments.\n\
          </rules>",
         workspace.display()
     );
@@ -133,34 +135,40 @@ pub fn assemble_system_prompt(
         }
     }
 
-    // 3. Advertise on-demand skills by name only (harness2 budget rule)
+    // 3. Advertise on-demand skills by name only (harness2 budget rule: built-in + workspace)
+    let mut names: Vec<String> = harness_tools::tools::meta::BUILTIN_SKILL_NAMES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
     let skills_dir = workspace.join(".rust-harness").join("skills");
-    let mut skills_text = String::new();
     if skills_dir.is_dir()
         && let Ok(entries) = std::fs::read_dir(&skills_dir)
     {
-        let mut names = Vec::new();
         for entry in entries.flatten() {
             if entry.path().join("SKILL.md").exists() {
                 names.push(entry.file_name().to_string_lossy().into_owned());
             }
         }
-        names.sort();
-        if !names.is_empty() {
-            skills_text = format!(
-                "<skills-available>Load on demand via `skill_load`: {}</skills-available>",
-                clip_chars(&names.join(", "), budget_left)
-            );
-            sections.insert("skills".to_owned(), skills_text.clone());
-        }
+    }
+    names.sort();
+    names.dedup();
+    let mut skills_text = String::new();
+    if !names.is_empty() && budget_left > 40 {
+        skills_text = format!(
+            "<skills-available>Load on demand via `skill_load`: {}</skills-available>",
+            clip_chars(&names.join(", "), budget_left)
+        );
+        sections.insert("skills".to_owned(), skills_text.clone());
     }
 
     let mut full = String::new();
-    for v in sections.values() {
-        if !full.is_empty() {
-            full.push_str("\n\n");
+    for key in ["core", "agents", "memory", "skills"] {
+        if let Some(v) = sections.get(key) {
+            if !full.is_empty() {
+                full.push_str("\n\n");
+            }
+            full.push_str(v);
         }
-        full.push_str(v);
     }
 
     PromptAssembly {

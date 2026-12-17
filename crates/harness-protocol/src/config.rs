@@ -99,6 +99,8 @@ impl ApprovalMode {
 pub struct LlamaServerConfig {
     pub executable: PathBuf,
     pub model_path: PathBuf,
+    /// Optional smaller GGUF draft model for speculative decoding (`--model-draft`).
+    pub draft_model_path: Option<PathBuf>,
     pub host: String,
     pub port: u16,
     pub vram_profile: VramProfile,
@@ -124,6 +126,7 @@ impl Default for LlamaServerConfig {
             model_path: PathBuf::from(
                 r"D:\Modeles_LLM\Qwen4-35B-A3B-Uncensored\Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf",
             ),
+            draft_model_path: None,
             host: "127.0.0.1".to_owned(),
             port: 9931,
             vram_profile: VramProfile::FitAuto,
@@ -190,6 +193,34 @@ impl Default for ContextConfig {
     }
 }
 
+/// Execution phase for a project-trusted external hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookPhase {
+    PreToolUse,
+    PostToolUse,
+}
+
+fn default_hook_tool_pattern() -> String {
+    "*".to_owned()
+}
+
+const fn default_hook_timeout_secs() -> u64 {
+    15
+}
+
+/// External command hook configured in a trusted `<workspace>/.rust-harness/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalHookConfig {
+    pub name: String,
+    pub phase: HookPhase,
+    #[serde(default = "default_hook_tool_pattern")]
+    pub tool_pattern: String,
+    pub command: String,
+    #[serde(default = "default_hook_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
 /// Top-level application configuration persisted in `%APPDATA%\rust-harness\config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -201,6 +232,11 @@ pub struct AppConfig {
     pub inline_spill_max_chars: usize,
     pub trusted_project_hashes: BTreeSet<String>,
     pub recent_workspaces: Vec<PathBuf>,
+    /// Automatically open a fresh-memory `/review` session when an autonomous `/goal` loop finishes.
+    pub auto_review_after_goal: bool,
+    /// Project-scoped external hooks loaded only from a SHA-256-trusted `.rust-harness/config.toml`.
+    #[serde(skip)]
+    pub external_hooks: Vec<ExternalHookConfig>,
 }
 
 impl Default for AppConfig {
@@ -213,6 +249,8 @@ impl Default for AppConfig {
             inline_spill_max_chars: 16_000,
             trusted_project_hashes: BTreeSet::new(),
             recent_workspaces: Vec::new(),
+            auto_review_after_goal: false,
+            external_hooks: Vec::new(),
         }
     }
 }
@@ -227,6 +265,7 @@ pub struct ProjectConfigOverride {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub ctx_size: Option<u32>,
     pub tool_call_mode: Option<ToolCallMode>,
+    pub hooks: Option<Vec<ExternalHookConfig>>,
 }
 
 impl AppConfig {
@@ -255,7 +294,49 @@ impl AppConfig {
         let mut cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML {}", path.display()))?;
         cfg.normalize_recent_workspaces();
+        cfg.sanitize();
         Ok(cfg)
+    }
+
+    /// Clamps/sanitizes invalid or out-of-range configuration values loaded from disk or overrides.
+    pub fn sanitize(&mut self) {
+        if self.llama.host.trim().is_empty() {
+            self.llama.host = "127.0.0.1".to_owned();
+        } else {
+            self.llama.host = self.llama.host.trim().to_owned();
+        }
+        if self.llama.port == 0 {
+            self.llama.port = 9931;
+        }
+        if self.llama.ctx_size == 0 {
+            self.llama.ctx_size = 32_768;
+        }
+        if self.llama.max_output_tokens == 0 {
+            self.llama.max_output_tokens = 4_096;
+        }
+        if !self.llama.temperature.is_finite() {
+            self.llama.temperature = 0.6;
+        } else {
+            self.llama.temperature = self.llama.temperature.clamp(0.0, 2.0);
+        }
+        if !self.llama.top_p.is_finite() {
+            self.llama.top_p = 0.95;
+        } else {
+            self.llama.top_p = self.llama.top_p.clamp(0.0, 1.0);
+        }
+        if !self.llama.min_p.is_finite() {
+            self.llama.min_p = 0.0;
+        } else {
+            self.llama.min_p = self.llama.min_p.clamp(0.0, 1.0);
+        }
+        self.context.microcompact_threshold_pct =
+            self.context.microcompact_threshold_pct.clamp(40, 95);
+        self.context.auto_compact_threshold_pct =
+            self.context.auto_compact_threshold_pct.clamp(50, 98);
+        if self.context.microcompact_threshold_pct >= self.context.auto_compact_threshold_pct {
+            self.context.microcompact_threshold_pct =
+                self.context.auto_compact_threshold_pct.saturating_sub(5);
+        }
     }
 
     /// Saves global configuration atomically.
@@ -266,15 +347,28 @@ impl AppConfig {
         self.save_to_path(&path)
     }
 
-    /// Saves configuration to a specific TOML file.
+    /// Saves configuration atomically to a specific TOML file (temp file + rename).
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create config dir {}", parent.display()))?;
         }
         let content = toml::to_string_pretty(self).context("failed to serialize config")?;
-        std::fs::write(path, content)
-            .with_context(|| format!("failed to write config {}", path.display()))
+        let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, content)
+            .with_context(|| format!("failed to write temp config {}", tmp.display()))?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                std::fs::rename(&tmp, path)
+                    .with_context(|| format!("failed to replace config {}", path.display()))?;
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e)
+                    .with_context(|| format!("failed to rename config {}", path.display()));
+            }
+        }
+        Ok(())
     }
 
     /// Computes the trust fingerprint for a workspace `.rust-harness/config.toml` file.
@@ -334,6 +428,13 @@ impl AppConfig {
         if let Some(tc) = ov.tool_call_mode {
             merged.llama.tool_call_mode = tc;
         }
+        if let Some(mut hooks) = ov.hooks {
+            for h in &mut hooks {
+                h.timeout_secs = h.timeout_secs.clamp(1, 60);
+            }
+            merged.external_hooks = hooks;
+        }
+        merged.sanitize();
         Ok(merged)
     }
 
@@ -354,6 +455,7 @@ impl AppConfig {
                 deduped.push(clean);
             }
         }
+        deduped.truncate(10);
         self.recent_workspaces = deduped;
     }
 }

@@ -29,40 +29,22 @@ pub fn canonical_key(path: &Path) -> PathBuf {
     }
 }
 
-/// Resolves a user/model-supplied path relative to `workspace`, rejecting path traversal outside `workspace`.
+/// Resolves a user/model-supplied path relative to `workspace`, rejecting path traversal
+/// and symlink/dangling-symlink escapes outside `workspace`.
 pub fn resolve_workspace_path(workspace: &Path, raw: &str) -> Result<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("Path cannot be empty");
     }
+    let ws_canon = dunce::canonicalize(workspace).unwrap_or_else(|_| normalize_lexical(workspace));
     let candidate = Path::new(trimmed);
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
-        workspace.join(candidate)
+        ws_canon.join(candidate)
     };
 
-    let ws_canon = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let normalized = normalize_lexical(&joined);
-
-    // Canonicalize existing ancestor to prevent symlink/junction escapes.
-    let target_canon = if normalized.exists() {
-        dunce::canonicalize(&normalized).unwrap_or_else(|_| normalized.clone())
-    } else {
-        let mut ancestor = normalized.as_path();
-        while !ancestor.exists() {
-            match ancestor.parent() {
-                Some(p) => ancestor = p,
-                None => break,
-            }
-        }
-        let anc_canon = dunce::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
-        if let Ok(rel) = normalized.strip_prefix(ancestor) {
-            anc_canon.join(rel)
-        } else {
-            normalized.clone()
-        }
-    };
+    let target_canon = resolve_with_symlinks(&joined, 0)?;
 
     let ws_cmp = canonical_key(&ws_canon);
     let target_cmp = canonical_key(&target_canon);
@@ -71,6 +53,64 @@ pub fn resolve_workspace_path(workspace: &Path, raw: &str) -> Result<PathBuf> {
     }
 
     Ok(target_canon)
+}
+
+/// Walks path components resolving symlinks (including dangling symlinks) up to 16 hops.
+fn resolve_with_symlinks(path: &Path, depth: u8) -> Result<PathBuf> {
+    use std::path::Component;
+    if depth > 16 {
+        bail!("Too many symlink hops while resolving '{}'", path.display());
+    }
+    let normalized = normalize_lexical(path);
+    let mut current = PathBuf::new();
+    let comps: Vec<Component<'_>> = normalized.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                current.pop();
+            }
+            c => current.push(c.as_os_str()),
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&current)
+            && meta.file_type().is_symlink()
+        {
+            let link_target = std::fs::read_link(&current)
+                .with_context(|| format!("failed to read symlink '{}'", current.display()))?;
+            let resolved_link = if link_target.is_absolute() {
+                link_target
+            } else {
+                current
+                    .parent()
+                    .map(|p| p.join(&link_target))
+                    .unwrap_or(link_target)
+            };
+            let mut remainder = resolved_link;
+            for rest in &comps[idx + 1..] {
+                remainder.push(rest.as_os_str());
+            }
+            return resolve_with_symlinks(&remainder, depth + 1);
+        }
+    }
+
+    if current.exists() {
+        Ok(dunce::canonicalize(&current).unwrap_or(current))
+    } else {
+        let mut ancestor = current.as_path();
+        while !ancestor.exists() {
+            match ancestor.parent() {
+                Some(p) if !p.as_os_str().is_empty() => ancestor = p,
+                _ => break,
+            }
+        }
+        if ancestor.exists()
+            && let Ok(anc_canon) = dunce::canonicalize(ancestor)
+            && let Ok(rel) = current.strip_prefix(ancestor)
+        {
+            return Ok(anc_canon.join(rel));
+        }
+        Ok(current)
+    }
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -166,10 +206,16 @@ impl FileTracker {
         if !path.exists() {
             bail!("File '{}' no longer exists on disk.", path.display());
         }
+        if !obs.existed {
+            bail!(
+                "FS_STALE: '{}' was created externally since it was last checked. Call `read_file` first.",
+                path.display()
+            );
+        }
         let current_bytes =
             std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
         let current_hash = sha256_hex(&current_bytes);
-        if obs.existed && obs.sha256 != current_hash {
+        if obs.sha256 != current_hash {
             bail!(
                 "FS_STALE: '{}' was modified externally since last read. Call `read_file` again before editing.",
                 path.display()
@@ -212,9 +258,10 @@ impl FileTracker {
         Ok(())
     }
 
-    /// Clears all recorded observations (e.g., on session switch).
+    /// Clears all recorded observations and per-path locks (e.g., on session switch).
     pub fn clear(&self) {
         self.observations.write().clear();
+        self.locks.write().clear();
     }
 }
 
@@ -238,6 +285,13 @@ mod tests {
         // External edit invalidates observation.
         std::fs::write(&file, b"fn b() {}\n").expect("overwrite");
         let err = tracker.validate_for_edit(&file).unwrap_err().to_string();
+        assert!(err.contains("FS_STALE"));
+
+        // File observed absent then created externally must also be rejected.
+        let created = dir.join("late.rs");
+        tracker.observe_absent(&created);
+        std::fs::write(&created, b"fn late() {}\n").expect("write");
+        let err = tracker.validate_for_edit(&created).unwrap_err().to_string();
         assert!(err.contains("FS_STALE"));
 
         let _ = std::fs::remove_dir_all(&dir);

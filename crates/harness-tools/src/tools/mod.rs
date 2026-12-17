@@ -1,7 +1,9 @@
+pub mod delegate;
 pub mod edit;
 pub mod git;
 pub mod meta;
 pub mod read;
+pub mod screenshot;
 pub mod search;
 pub mod shell;
 
@@ -55,6 +57,7 @@ pub struct ToolOutput {
     pub content: String,
     pub diff_preview: Option<String>,
     pub spill_path: Option<PathBuf>,
+    pub screenshot_path: Option<PathBuf>,
     pub files_touched: Vec<PathBuf>,
 }
 
@@ -66,6 +69,7 @@ impl ToolOutput {
             content: content.into(),
             diff_preview: None,
             spill_path: None,
+            screenshot_path: None,
             files_touched: Vec::new(),
         }
     }
@@ -77,6 +81,7 @@ impl ToolOutput {
             content: content.into(),
             diff_preview: None,
             spill_path: None,
+            screenshot_path: None,
             files_touched: Vec::new(),
         }
     }
@@ -169,6 +174,8 @@ pub fn default_tool_registry() -> ToolRegistry {
     reg.register(Arc::new(git::GitDiffTool));
     reg.register(Arc::new(meta::SessionMetadataTool));
     reg.register(Arc::new(meta::SkillLoadTool));
+    reg.register(Arc::new(screenshot::TakeScreenshotTool));
+    reg.register(Arc::new(delegate::DelegateTaskTool));
     reg
 }
 

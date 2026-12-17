@@ -185,63 +185,68 @@ fn show_sessions_tab(ui: &mut egui::Ui, state: &mut UiState) {
         .auto_shrink(false)
         .show(ui, |ui| {
             for sess in sessions {
-                let is_active = sess.id == active_id;
-                let prefix = if sess.parent_id.is_some() { "↳ " } else { "" };
-                let card = Frame::new()
-                    .fill(if is_active {
-                        Palette::ACCENT_SOFT
-                    } else {
-                        Palette::CARD
-                    })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if is_active {
-                            Palette::ACCENT
+                ui.push_id(&sess.id, |ui| {
+                    let is_active = sess.id == active_id;
+                    let prefix = if sess.parent_id.is_some() { "↳ " } else { "" };
+                    let card = Frame::new()
+                        .fill(if is_active {
+                            Palette::ACCENT_SOFT
                         } else {
-                            Palette::BORDER
-                        },
-                    ))
-                    .corner_radius(6)
-                    .inner_margin(Margin::symmetric(8, 6));
+                            Palette::CARD
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if is_active {
+                                Palette::ACCENT
+                            } else {
+                                Palette::BORDER
+                            },
+                        ))
+                        .corner_radius(6)
+                        .inner_margin(Margin::symmetric(8, 6));
 
-                card.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let title_btn = ui.add(
-                            egui::Button::new(
-                                RichText::new(format!("{prefix}{}", sess.title))
-                                    .size(12.5)
-                                    .color(Palette::TEXT_PRIMARY),
-                            )
-                            .frame(false),
-                        );
-                        if title_btn.clicked() && !is_active {
-                            state.send_cmd(UiCommand::SwitchSession {
-                                session_id: sess.id.clone(),
-                            });
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button(regular::TRASH)
-                                .on_hover_text("Supprimer la session")
-                                .clicked()
-                            {
-                                state.send_cmd(UiCommand::DeleteSession {
+                    card.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let title_btn = ui.add(
+                                egui::Button::new(
+                                    RichText::new(format!("{prefix}{}", sess.title))
+                                        .size(12.5)
+                                        .color(Palette::TEXT_PRIMARY),
+                                )
+                                .frame(false),
+                            );
+                            if title_btn.clicked() && !is_active {
+                                state.send_cmd(UiCommand::SwitchSession {
                                     session_id: sess.id.clone(),
                                 });
                             }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button(regular::TRASH)
+                                        .on_hover_text("Supprimer la session")
+                                        .clicked()
+                                    {
+                                        state.send_cmd(UiCommand::DeleteSession {
+                                            session_id: sess.id.clone(),
+                                        });
+                                    }
+                                },
+                            );
                         });
+                        ui.label(
+                            RichText::new(format!(
+                                "{} évts · {}",
+                                sess.event_count,
+                                sess.updated_at.format("%d/%m %H:%M")
+                            ))
+                            .size(10.5)
+                            .color(Palette::TEXT_MUTED),
+                        );
                     });
-                    ui.label(
-                        RichText::new(format!(
-                            "{} évts · {}",
-                            sess.event_count,
-                            sess.updated_at.format("%d/%m %H:%M")
-                        ))
-                        .size(10.5)
-                        .color(Palette::TEXT_MUTED),
-                    );
+                    ui.add_space(4.0);
                 });
-                ui.add_space(4.0);
             }
         });
 }
@@ -268,44 +273,46 @@ fn show_checkpoints_tab(ui: &mut egui::Ui, state: &mut UiState) {
                 return;
             }
             for cp in cps {
-                Frame::new()
-                    .fill(Palette::CARD)
-                    .stroke(Stroke::new(1.0, Palette::BORDER))
-                    .corner_radius(6)
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("#{} · {}", cp.id, cp.label))
-                                .size(12.0)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(cp.created_at.format("%H:%M:%S").to_string())
-                                .size(10.5)
-                                .color(Palette::TEXT_MUTED),
-                        );
-                        ui.horizontal(|ui| {
-                            if ui.small_button("↺ Fichiers").clicked() {
-                                state.send_cmd(UiCommand::Rewind {
-                                    checkpoint_id: cp.id,
-                                    mode: harness_protocol::RewindMode::Workspace,
-                                });
-                            }
-                            if ui.small_button("↺ Conv").clicked() {
-                                state.send_cmd(UiCommand::Rewind {
-                                    checkpoint_id: cp.id,
-                                    mode: harness_protocol::RewindMode::Conversation,
-                                });
-                            }
-                            if ui.small_button("↺ Tout").clicked() {
-                                state.send_cmd(UiCommand::Rewind {
-                                    checkpoint_id: cp.id,
-                                    mode: harness_protocol::RewindMode::Both,
-                                });
-                            }
+                ui.push_id(cp.id, |ui| {
+                    Frame::new()
+                        .fill(Palette::CARD)
+                        .stroke(Stroke::new(1.0, Palette::BORDER))
+                        .corner_radius(6)
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("#{} · {}", cp.id, cp.label))
+                                    .size(12.0)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(cp.created_at.format("%H:%M:%S").to_string())
+                                    .size(10.5)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.small_button("↺ Fichiers").clicked() {
+                                    state.send_cmd(UiCommand::Rewind {
+                                        checkpoint_id: cp.id,
+                                        mode: harness_protocol::RewindMode::Workspace,
+                                    });
+                                }
+                                if ui.small_button("↺ Conv").clicked() {
+                                    state.send_cmd(UiCommand::Rewind {
+                                        checkpoint_id: cp.id,
+                                        mode: harness_protocol::RewindMode::Conversation,
+                                    });
+                                }
+                                if ui.small_button("↺ Tout").clicked() {
+                                    state.send_cmd(UiCommand::Rewind {
+                                        checkpoint_id: cp.id,
+                                        mode: harness_protocol::RewindMode::Both,
+                                    });
+                                }
+                            });
                         });
-                    });
-                ui.add_space(4.0);
+                    ui.add_space(4.0);
+                });
             }
         });
 }

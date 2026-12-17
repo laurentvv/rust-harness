@@ -5,7 +5,6 @@ use egui_commonmark::CommonMarkViewer;
 use egui_phosphor::regular;
 use harness_core::prompt::estimate_tokens;
 use harness_protocol::{ApprovalDecision, EventPayload, ToolResultRecord, UiCommand};
-use std::collections::HashMap;
 
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/open", "Ouvrir un répertoire de projet (/open <chemin>)"),
@@ -26,6 +25,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "Forker la session courante sur une nouvelle branche",
     ),
     ("/goal", "Démarrer une boucle autonome /goal <objectif>"),
+    (
+        "/review",
+        "Revue de code auto dans une nouvelle session isolée (mémoire vierge)",
+    ),
     ("/clear", "Ouvrir une nouvelle session vierge"),
     (
         "/context",
@@ -65,30 +68,22 @@ pub fn show_chat_view(ui: &mut egui::Ui, state: &mut UiState) {
 }
 
 fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
-    // Map tool_call_id -> ToolResultRecord for unified rich Tool Cards.
-    let mut tool_results: HashMap<String, ToolResultRecord> = HashMap::new();
-    for ev in &state.events {
-        if let EventPayload::ToolResult(tr) = &ev.payload {
-            tool_results.insert(tr.tool_call_id.clone(), tr.clone());
-        }
-    }
+    // O(1) Arc handle to incrementally maintained tool results cache.
+    let tool_results = std::sync::Arc::clone(&state.tool_results_by_id);
 
     let events_snapshot = state.events.clone();
     let approvals_snapshot = state.pending_approvals.clone();
     let mut copy_text: Option<String> = None;
     let mut starter_prompt: Option<String> = None;
 
+    let scroll_was_requested = state.scroll_to_bottom_requested;
     let scroll_output = ScrollArea::vertical()
         .id_salt("chat_timeline_scroll")
         .auto_shrink([false, false])
         .stick_to_bottom(state.stick_to_bottom)
         .show(ui, |ui| {
-            if state.scroll_to_bottom_requested {
-                ui.scroll_to_cursor(Some(Align::BOTTOM));
-                state.scroll_to_bottom_requested = false;
-            }
-
             if events_snapshot.is_empty() && !state.busy {
+                state.scroll_to_bottom_requested = false;
                 let (chosen, open_dir) = show_welcome_hero(ui, state);
                 starter_prompt = chosen;
                 if open_dir {
@@ -100,10 +95,11 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
             ui.add_space(4.0);
 
             for ev in &events_snapshot {
+                ui.push_id(ev.seq, |ui| {
                 match &ev.payload {
                     EventPayload::UserMessage { text, hidden } => {
                         if *hidden {
-                            continue;
+                            return;
                         }
                         show_user_card(ui, text);
                         ui.add_space(10.0);
@@ -155,6 +151,12 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                                 } else {
                                     state.expanded_tools.insert(tc.id.clone());
                                 }
+                            }
+                            if let Some(shot_path) =
+                                res.and_then(|r| r.screenshot_path.as_ref())
+                            {
+                                ui.add_space(4.0);
+                                show_inline_screenshot(ui, state, shot_path);
                             }
                             ui.add_space(4.0);
                         }
@@ -283,6 +285,7 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                     }
                     _ => {}
                 }
+                });
             }
 
             // Live streaming block
@@ -444,14 +447,21 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
             }
 
             ui.add_space(16.0);
+            if state.scroll_to_bottom_requested {
+                ui.scroll_to_cursor(Some(Align::BOTTOM));
+                state.scroll_to_bottom_requested = false;
+            }
         });
 
-    // Track whether the user scrolled away from the bottom.
-    let max_scroll = (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
-    if max_scroll > 20.0 {
-        state.stick_to_bottom = scroll_output.state.clamped_offset().y >= max_scroll - 28.0;
-    } else {
-        state.stick_to_bottom = true;
+    // Track whether the user scrolled away from the bottom (skip on frames with programmatic scroll).
+    if !scroll_was_requested {
+        let max_scroll =
+            (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
+        if max_scroll > 20.0 {
+            state.stick_to_bottom = scroll_output.state.clamped_offset().y >= max_scroll - 28.0;
+        } else {
+            state.stick_to_bottom = true;
+        }
     }
 
     if !state.stick_to_bottom {
@@ -474,6 +484,60 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
     if let Some(prompt) = starter_prompt {
         state.send_cmd(UiCommand::SendPrompt { text: prompt });
     }
+}
+
+fn show_inline_screenshot(ui: &mut egui::Ui, state: &mut UiState, path: &std::path::Path) {
+    let ctx = ui.ctx().clone();
+    let Some((tex_id, orig_size)) = state.get_or_load_texture(&ctx, path) else {
+        return;
+    };
+    let max_w = ui.available_width().clamp(160.0, 520.0);
+    let max_h = 320.0f32;
+    let scale = (max_w / orig_size.x.max(1.0))
+        .min(max_h / orig_size.y.max(1.0))
+        .min(1.0);
+    let disp = egui::vec2(orig_size.x * scale, orig_size.y * scale);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("screenshot.png");
+
+    Frame::new()
+        .fill(Palette::SURFACE)
+        .stroke(Stroke::new(1.0, Palette::BORDER_ACTIVE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            let img_resp = ui
+                .add(
+                    egui::Image::new(egui::load::SizedTexture::new(tex_id, disp))
+                        .corner_radius(4.0)
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Cliquer pour agrandir la capture");
+            if img_resp.clicked() {
+                state.preview_screenshot = Some(path.to_path_buf());
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {file_name} ({}×{})",
+                        regular::IMAGE,
+                        orig_size.x as u32,
+                        orig_size.y as u32
+                    ))
+                    .size(11.0)
+                    .color(Palette::TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Agrandir").clicked() {
+                        state.preview_screenshot = Some(path.to_path_buf());
+                    }
+                });
+            });
+        });
 }
 
 fn show_welcome_hero(ui: &mut egui::Ui, state: &UiState) -> (Option<String>, bool) {
@@ -803,7 +867,9 @@ pub fn render_compact_diff(ui: &mut egui::Ui, unified_diff: &str) {
 fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
     // Active `@` file autocomplete or `/` slash command popup above the composer
     let trimmed_end = state.composer_input.trim_end();
-    if let Some(at_pos) = state.composer_input.rfind('@') {
+    if let Some(at_pos) = state.composer_input.rfind('@')
+        && (at_pos == 0 || state.composer_input[..at_pos].ends_with(char::is_whitespace))
+    {
         let token = &state.composer_input[at_pos + 1..];
         if !token.contains(' ') && !token.contains('\n') {
             let needle = token.to_lowercase();
@@ -886,9 +952,21 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
         ui.add_space(4.0);
     }
 
-    // Queued steer / followup status pills
-    if state.queued_steer > 0 || state.queued_followup > 0 || state.paused {
+    // Queued steer / followup / live subagent status pills
+    if state.queued_steer > 0
+        || state.queued_followup > 0
+        || state.paused
+        || state.subagent_progress.is_some()
+    {
         ui.horizontal(|ui| {
+            if let Some(ref prog) = state.subagent_progress {
+                let _ = pill_badge(
+                    ui,
+                    &format!("{} {prog}", regular::LIGHTNING),
+                    Palette::ACCENT,
+                    Palette::ACCENT_SOFT,
+                );
+            }
             if state.paused {
                 let _ = pill_badge(ui, "PAUSE (F6)", Palette::WARNING, Palette::WARNING_BG);
             }
@@ -918,7 +996,8 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            let prev_len = state.composer_input.len();
+            let prev_text = state.composer_input.clone();
+            let prev_len = prev_text.len();
             let had_paste_event =
                 ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
             let resp = ui.add(
@@ -947,18 +1026,43 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
                 state.composer_input.push_str(&pasted);
             }
 
-            // Collapse huge pastes (> 1000 chars or > 12 lines) into `[Collé X Ko]` chips (`a0lite` pépite)
+            // Collapse huge pastes (> 1000 bytes) into `[Collé X Ko]` chips safely on UTF-8 char boundaries.
             let delta = state.composer_input.len().saturating_sub(prev_len);
             if delta > 1_000 {
-                let pasted = state.composer_input[prev_len..].to_owned();
-                let kb = (pasted.len() as f32 / 1024.0).max(1.0);
-                let chip = format!("[Collé {kb:.1} Ko #{}]", state.collapsed_pastes.len() + 1);
-                state.composer_input.truncate(prev_len);
-                state.composer_input.push_str(&chip);
-                state.collapsed_pastes.push(CollapsedPaste {
-                    label: chip,
-                    full_text: pasted,
-                });
+                let prefix_len = prev_text
+                    .char_indices()
+                    .zip(state.composer_input.char_indices())
+                    .take_while(|((_, a), (_, b))| a == b)
+                    .last()
+                    .map_or(0, |((idx, ch), _)| idx + ch.len_utf8());
+                let prev_rem = &prev_text[prefix_len..];
+                let new_rem = &state.composer_input[prefix_len..];
+                let suffix_len = prev_rem
+                    .chars()
+                    .rev()
+                    .zip(new_rem.chars().rev())
+                    .take_while(|(a, b)| a == b)
+                    .map(|(a, _)| a.len_utf8())
+                    .sum::<usize>();
+                let ins_end = state.composer_input.len().saturating_sub(suffix_len);
+                if ins_end > prefix_len
+                    && state.composer_input.is_char_boundary(prefix_len)
+                    && state.composer_input.is_char_boundary(ins_end)
+                {
+                    let pasted = state.composer_input[prefix_len..ins_end].to_owned();
+                    if pasted.len() > 1_000 {
+                        let kb = (pasted.len() as f32 / 1024.0).max(1.0);
+                        let chip =
+                            format!("[Collé {kb:.1} Ko #{}]", state.collapsed_pastes.len() + 1);
+                        state
+                            .composer_input
+                            .replace_range(prefix_len..ins_end, &chip);
+                        state.collapsed_pastes.push(CollapsedPaste {
+                            label: chip,
+                            full_text: pasted,
+                        });
+                    }
+                }
             }
 
             // Keyboard handling when composer has focus
