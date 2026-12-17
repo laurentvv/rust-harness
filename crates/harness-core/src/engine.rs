@@ -1541,10 +1541,16 @@ impl AgentEngine {
                                 ),
                             },
                         );
-                        extra_nudge = Some(
+                        extra_nudge = Some(if force_text_fallback {
+                            // In text mode the model must abandon its `<tool_call>` habit: the
+                            // server extracts those from the raw output and 500s on a truncated
+                            // block before our client protocol can help.
+                            "<system-reminder>Your previous tool call failed. Reply with ONE tool invocation in EXACTLY this format and nothing else:\n<HARNESS_CALL>{\"name\":\"TOOL\",\"arguments\":{...}}</HARNESS_CALL>\nNever write <tool_call>. Keep the JSON complete and small (one focused call).</system-reminder>"
+                                .to_owned()
+                        } else {
                             "<system-reminder>Your previous tool call failed because its JSON arguments were malformed or truncated. Re-issue the tool call with valid JSON (emit one focused tool call at a time if arguments are large).</system-reminder>"
-                                .to_owned(),
-                        );
+                                .to_owned()
+                        });
                         continue;
                     }
                     Err(e) => return Err(e),
