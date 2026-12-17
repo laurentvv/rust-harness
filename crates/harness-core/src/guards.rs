@@ -166,30 +166,27 @@ static BAD_PATTERN_RE: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 
 impl AutoRetryPatterns {
     pub fn observe(&mut self, delta: &StreamDelta) -> StreamAction {
-        match delta {
-            StreamDelta::Content(s) | StreamDelta::Reasoning(s) => {
-                self.accumulated.push_str(s);
-                for (name, re) in BAD_PATTERN_RE.iter() {
-                    if re.is_match(&self.accumulated) {
-                        return StreamAction::Abort {
-                            guard: format!("auto_pattern:{name}"),
-                            reason: format!(
-                                "Model emitted malformed tool syntax (`{name}`); aborting for clean retry."
-                            ),
-                        };
-                    }
-                }
-                // Keep a bounded rolling tail so regex matching stays O(1) per streamed token.
-                const MAX_TAIL_BYTES: usize = 256;
-                if self.accumulated.len() > MAX_TAIL_BYTES {
-                    let keep_from = floor_char_boundary(
-                        &self.accumulated,
-                        self.accumulated.len() - MAX_TAIL_BYTES,
-                    );
-                    self.accumulated.drain(..keep_from);
+        // Reasoning regularly quotes malformed tool syntax while the model thinks about
+        // formats; aborting on it kills legitimate turns. Only visible content counts.
+        if let StreamDelta::Content(s) = delta {
+            self.accumulated.push_str(s);
+            for (name, re) in BAD_PATTERN_RE.iter() {
+                if re.is_match(&self.accumulated) {
+                    return StreamAction::Abort {
+                        guard: format!("auto_pattern:{name}"),
+                        reason: format!(
+                            "Model emitted malformed tool syntax (`{name}`); aborting for clean retry."
+                        ),
+                    };
                 }
             }
-            _ => {}
+            // Keep a bounded rolling tail so regex matching stays O(1) per streamed token.
+            const MAX_TAIL_BYTES: usize = 256;
+            if self.accumulated.len() > MAX_TAIL_BYTES {
+                let keep_from =
+                    floor_char_boundary(&self.accumulated, self.accumulated.len() - MAX_TAIL_BYTES);
+                self.accumulated.drain(..keep_from);
+            }
         }
         StreamAction::Continue
     }
@@ -381,6 +378,14 @@ impl ResultAnomalyDetector {
             self.recent_result_sigs.pop_front();
         }
         self.recent_result_sigs.push_back(full_sig);
+
+        // Read-only inspection commands are *expected* to repeat: the system prompt itself
+        // asks for a final `git_status` before concluding, and re-running unchanged tests is
+        // the documented verification workflow. Only flag genuinely suspicious repetition.
+        const EXPECTED_REPEAT_TOOLS: [&str; 2] = ["git_status", "git_diff"];
+        if EXPECTED_REPEAT_TOOLS.contains(&tool_name) {
+            return None;
+        }
 
         if same_result_hits >= 1 {
             return Some(format!(

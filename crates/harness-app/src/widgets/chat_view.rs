@@ -76,7 +76,6 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
     let mut copy_text: Option<String> = None;
     let mut starter_prompt: Option<String> = None;
 
-    let scroll_was_requested = state.scroll_to_bottom_requested;
     let scroll_output = ScrollArea::vertical()
         .id_salt("chat_timeline_scroll")
         .auto_shrink([false, false])
@@ -453,15 +452,14 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
             }
         });
 
-    // Track whether the user scrolled away from the bottom (skip on frames with programmatic scroll).
-    if !scroll_was_requested {
-        let max_scroll =
-            (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
-        if max_scroll > 20.0 {
-            state.stick_to_bottom = scroll_output.state.clamped_offset().y >= max_scroll - 28.0;
-        } else {
-            state.stick_to_bottom = true;
-        }
+    // Track whether the user scrolled away from the bottom. Runs on every frame: skipping it
+    // on programmatic-scroll frames is what let the scroll lock fight the user's wheel during
+    // streaming.
+    let max_scroll = (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
+    if max_scroll > 20.0 {
+        state.stick_to_bottom = scroll_output.state.clamped_offset().y >= max_scroll - 28.0;
+    } else {
+        state.stick_to_bottom = true;
     }
 
     if !state.stick_to_bottom {
@@ -1073,9 +1071,24 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
                 let f2 = ui.input(|i| i.key_pressed(Key::F2));
 
                 if enter && !shift {
-                    // Undo the newline egui inserted when Enter was pressed.
-                    if state.composer_input.ends_with('\n') {
-                        state.composer_input.pop();
+                    // Undo the newline egui inserted at the caret: it sits at the first
+                    // divergence from `prev_text`, not necessarily at the end (and popping the
+                    // last byte used to eat a legitimate trailing newline instead).
+                    if state.composer_input.len() == prev_text.len() + 1 {
+                        let prefix = prev_text
+                            .char_indices()
+                            .zip(state.composer_input.char_indices())
+                            .take_while(|((_, a), (_, b))| a == b)
+                            .last()
+                            .map_or(0, |((idx, ch), _)| idx + ch.len_utf8());
+                        if state.composer_input.is_char_boundary(prefix)
+                            && state
+                                .composer_input
+                                .get(prefix..prefix + 1)
+                                .is_some_and(|c| c == "\n")
+                        {
+                            state.composer_input.replace_range(prefix..prefix + 1, "");
+                        }
                     }
                     state.submit_composer(false, false);
                 } else if tab && state.busy {

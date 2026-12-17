@@ -69,7 +69,9 @@ pub struct UiState {
 
     pub active_session: Option<SessionInfo>,
     pub sessions: Vec<SessionInfo>,
-    pub events: Vec<SessionEvent>,
+    /// `Arc`-shared events: the chat view clones this Vec every frame, and a deep clone of the
+    /// whole conversation at 60-120 fps is a guaranteed stutter on long sessions.
+    pub events: Vec<Arc<SessionEvent>>,
     pub checkpoints: Vec<CheckpointInfo>,
     pub diffs: Vec<DiffFileSummary>,
     pub selected_diff_idx: usize,
@@ -131,6 +133,9 @@ pub struct UiState {
     pub goal_input: String,
     pub show_goal_modal: bool,
     pub preview_screenshot: Option<PathBuf>,
+    last_pause_toggle: Option<Instant>,
+    /// Session awaiting the second trash click that actually deletes it.
+    pub delete_confirm: Option<(String, Instant)>,
 
     // Caching & Rendering helpers
     pub tool_results_by_id: Arc<HashMap<String, ToolResultRecord>>,
@@ -213,6 +218,8 @@ impl UiState {
             goal_input: String::new(),
             show_goal_modal: false,
             preview_screenshot: None,
+            last_pause_toggle: None,
+            delete_confirm: None,
             tool_results_by_id: Arc::new(HashMap::new()),
             diff_version: 0,
             cached_sbs_diff: None,
@@ -228,6 +235,38 @@ impl UiState {
 
     pub fn send_cmd(&self, cmd: UiCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Sends `TogglePause` at most once per debounce window: `key_pressed` also fires on
+    /// key-repeat, and holding F6 must not machine-gun the pause state.
+    pub fn toggle_pause_debounced(&mut self) {
+        if self
+            .last_pause_toggle
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
+        {
+            self.last_pause_toggle = Some(Instant::now());
+            self.send_cmd(UiCommand::TogglePause);
+        }
+    }
+
+    /// Arms the trash icon for `session_id`; a second click within the window deletes.
+    pub fn confirm_delete_session(&mut self, session_id: &str) {
+        let armed = self
+            .delete_confirm
+            .as_ref()
+            .is_some_and(|(id, at)| id == session_id && at.elapsed() < Duration::from_secs(3));
+        if armed {
+            self.delete_confirm = None;
+            self.send_cmd(UiCommand::DeleteSession {
+                session_id: session_id.to_owned(),
+            });
+        } else {
+            self.delete_confirm = Some((session_id.to_owned(), Instant::now()));
+            self.push_toast(
+                "Cliquer à nouveau sur la corbeille pour confirmer la suppression.",
+                false,
+            );
+        }
     }
 
     /// Opens the native Windows folder picker on a background thread so the UI never freezes.
@@ -287,6 +326,10 @@ impl UiState {
         ctx: &egui::Context,
         path: &Path,
     ) -> Option<(egui::TextureId, egui::Vec2)> {
+        // Evict everything past a sane budget: each decoded screenshot is a full RGBA image.
+        if self.image_textures.len() > 24 {
+            self.image_textures.clear();
+        }
         if !self.image_textures.contains_key(path) {
             let loaded = image::open(path).ok().map(|dyn_img| {
                 let rgba = dyn_img.to_rgba8();
@@ -346,16 +389,10 @@ impl UiState {
                     StreamDelta::Reasoning(r) => {
                         self.prefill_progress = None;
                         self.live_reasoning.push_str(&r);
-                        if self.stick_to_bottom {
-                            self.scroll_to_bottom_requested = true;
-                        }
                     }
                     StreamDelta::Content(c) => {
                         self.prefill_progress = None;
                         self.live_content.push_str(&c);
-                        if self.stick_to_bottom {
-                            self.scroll_to_bottom_requested = true;
-                        }
                     }
                     StreamDelta::ToolCallStarted { index, id, name } => {
                         self.prefill_progress = None;
@@ -377,6 +414,15 @@ impl UiState {
                     StreamDelta::StepFinished { .. } => {}
                 },
                 AgentUpdate::EventAppended(ev) => {
+                    // Only the visible session's events belong to the timeline: a delegated
+                    // subagent asking for approval appends to its own child session.
+                    if self
+                        .active_session
+                        .as_ref()
+                        .is_some_and(|s| s.id != ev.session_id)
+                    {
+                        continue;
+                    }
                     if matches!(ev.payload, EventPayload::AssistantMessage { .. }) {
                         self.live_reasoning.clear();
                         self.live_content.clear();
@@ -394,7 +440,7 @@ impl UiState {
                             self.refresh_workspace_files_debounced();
                         }
                     }
-                    self.events.push(ev);
+                    self.events.push(Arc::new(ev));
                     if self.stick_to_bottom {
                         self.scroll_to_bottom_requested = true;
                     }
@@ -414,7 +460,7 @@ impl UiState {
                         }
                     }
                     self.tool_results_by_id = Arc::new(tr_map);
-                    self.events = events;
+                    self.events = events.into_iter().map(Arc::new).collect();
                     self.checkpoints = checkpoints;
                     self.diff_version = self.diff_version.wrapping_add(1);
                     self.cached_sbs_diff = None;
@@ -536,8 +582,20 @@ impl UiState {
         if text.is_empty() {
             return;
         }
-        for paste in self.collapsed_pastes.drain(..) {
-            text = text.replace(&paste.label, &paste.full_text);
+        let pastes = std::mem::take(&mut self.collapsed_pastes);
+        for paste in pastes {
+            if text.contains(&paste.label) {
+                text = text.replace(&paste.label, &paste.full_text);
+            } else {
+                // The chip was edited: re-sending its literal text would hide the loss.
+                self.push_toast(
+                    format!(
+                        "Marqueur {} modifié — le contenu collé n'a pas été réinséré.",
+                        paste.label
+                    ),
+                    true,
+                );
+            }
         }
         self.composer_input.clear();
 
@@ -629,17 +687,25 @@ impl UiState {
                 Some(())
             }
             "/rewind" => {
-                if let Some(cp) = self.checkpoints.first() {
-                    self.send_cmd(UiCommand::Rewind {
-                        checkpoint_id: cp.id,
-                        mode: harness_protocol::RewindMode::Both,
-                    });
-                } else {
-                    self.push_toast("Aucun checkpoint disponible.", true);
-                }
+                // Opening the Checkpoints tab forces a deliberate choice of checkpoint and
+                // restore mode instead of a Both-restore fired from one keystroke.
+                self.show_left_panel = true;
+                self.left_tab = LeftTab::Checkpoints;
+                self.push_toast(
+                    "Choisissez le checkpoint et le mode de restauration dans l'onglet Checkpoints.",
+                    false,
+                );
                 Some(())
             }
-            _ => None,
+            other => {
+                // A typo like `/compac` must not silently become a model prompt.
+                self.push_toast(
+                    format!("Commande inconnue : {other} (Ctrl+K pour la liste)"),
+                    true,
+                );
+                self.composer_input = raw.to_owned();
+                Some(())
+            }
         }
     }
 }
@@ -697,7 +763,10 @@ fn scan_workspace_files_blocking(workspace: &Path) -> Vec<WorkspaceFileEntry> {
 fn read_git_status_map(workspace: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut cmd = Command::new("git");
-    cmd.args(["status", "--porcelain"]).current_dir(workspace);
+    // quotePath=false: git would otherwise C-escape every accented file name and the status
+    // badges would never match the walker's UTF-8 paths.
+    cmd.args(["-c", "core.quotePath=false", "status", "--porcelain"])
+        .current_dir(workspace);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

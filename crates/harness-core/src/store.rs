@@ -7,7 +7,7 @@ use harness_protocol::{
 use harness_tools::build_unified_diff;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -245,13 +245,16 @@ impl EventStore {
     /// Loads all events for `session_id` up to `active_leaf_seq` in sequence order.
     pub fn load_events(&self, session_id: &str) -> Result<Vec<SessionEvent>> {
         let conn = self.conn.lock();
+        // A missing session is an error, not "every event ever written": the old fallback
+        // returned the whole log past a rewind point whenever this lookup failed.
         let leaf: i64 = conn
             .query_row(
                 "SELECT active_leaf_seq FROM sessions WHERE id = ?1",
                 params![session_id],
                 |r| r.get(0),
             )
-            .unwrap_or(i64::MAX);
+            .optional()?
+            .with_context(|| format!("session {session_id} not found"))?;
 
         let mut stmt = conn.prepare(
             "SELECT session_id, seq, parent_seq, timestamp, surface_op_json, payload_json
@@ -276,11 +279,14 @@ impl EventStore {
         let mut out = Vec::new();
         for r in rows {
             let (sid, seq, parent_seq, ts, op_json, pl_json) = r?;
-            let surface_op: SurfaceOp = serde_json::from_str(&op_json)?;
-            let payload: EventPayload = serde_json::from_str(&pl_json)?;
+            let surface_op: SurfaceOp = serde_json::from_str(&op_json)
+                .with_context(|| format!("corrupt surface_op for event {seq} of session {sid}"))?;
+            let payload: EventPayload = serde_json::from_str(&pl_json)
+                .with_context(|| format!("corrupt payload for event {seq} of session {sid}"))?;
             let timestamp = DateTime::parse_from_rfc3339(&ts)
                 .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
+                // Deterministic fallback: replay must not depend on the wall clock.
+                .unwrap_or_else(|_| DateTime::<Utc>::UNIX_EPOCH);
             out.push(SessionEvent {
                 session_id: sid,
                 seq,
@@ -378,23 +384,20 @@ impl EventStore {
             ],
         )?;
 
-        for ev in source_events.into_iter().filter(|e| e.seq <= from_seq) {
-            leaf = leaf.max(ev.seq);
-            copied_count += 1;
-            tx.execute(
-                "INSERT INTO events (session_id, seq, parent_seq, timestamp, event_type, surface_op_json, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    new_id,
-                    ev.seq,
-                    ev.parent_seq,
-                    ev.timestamp.to_rfc3339(),
-                    payload_kind(&ev.payload),
-                    serde_json::to_string(&ev.surface_op)?,
-                    serde_json::to_string(&ev.payload)?
-                ],
+        // Checkpoint rows are copied first, in `id` order, so the n-th copied row received the
+        // n-th new id: that lets the copied `CheckpointCreated` events point at ids that exist
+        // in the branch instead of at the source session's rows.
+        let copied_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM checkpoints WHERE session_id = ?1 AND turn_seq <= ?2 ORDER BY id ASC",
             )?;
-        }
+            let ids = stmt.query_map(params![source_session_id, from_seq], |r| r.get(0))?;
+            ids.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let max_id_before: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM checkpoints", [], |r| {
+                r.get(0)
+            })?;
         tx.execute(
             "INSERT INTO checkpoints (session_id, turn_seq, label, file_path, existed_before, before_content, after_content, created_at)
              SELECT ?1, turn_seq, label, file_path, existed_before, before_content, after_content, created_at
@@ -403,6 +406,47 @@ impl EventStore {
              ORDER BY id ASC",
             params![new_id, source_session_id, from_seq],
         )?;
+        let new_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM checkpoints WHERE session_id = ?1 AND id > ?2 ORDER BY id ASC",
+            )?;
+            let ids = stmt.query_map(params![new_id, max_id_before], |r| r.get(0))?;
+            ids.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let checkpoint_ids: HashMap<i64, i64> = copied_ids.into_iter().zip(new_ids).collect();
+
+        for ev in source_events.into_iter().filter(|e| e.seq <= from_seq) {
+            leaf = leaf.max(ev.seq);
+            copied_count += 1;
+            let payload = match ev.payload {
+                EventPayload::CheckpointCreated {
+                    checkpoint_id,
+                    label,
+                    files,
+                } => EventPayload::CheckpointCreated {
+                    checkpoint_id: checkpoint_ids
+                        .get(&checkpoint_id)
+                        .copied()
+                        .unwrap_or(checkpoint_id),
+                    label,
+                    files,
+                },
+                other => other,
+            };
+            tx.execute(
+                "INSERT INTO events (session_id, seq, parent_seq, timestamp, event_type, surface_op_json, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    new_id,
+                    ev.seq,
+                    ev.parent_seq,
+                    ev.timestamp.to_rfc3339(),
+                    payload_kind(&payload),
+                    serde_json::to_string(&ev.surface_op)?,
+                    serde_json::to_string(&payload)?
+                ],
+            )?;
+        }
         tx.execute(
             "UPDATE sessions SET active_leaf_seq = ?1 WHERE id = ?2",
             params![leaf, new_id],
@@ -514,6 +558,10 @@ impl EventStore {
 
         let mut out = Vec::new();
         for (path, (before, after)) in by_file {
+            // Checkpoints hold the exact on-disk text (BOM, CRLF). Diffs are about changed
+            // lines, so they are computed and displayed on the LF-normalized form.
+            let before = before.as_deref().map(display_text);
+            let after = after.as_deref().map(display_text);
             let before_str = before.as_deref().unwrap_or("");
             let after_str = after.as_deref().unwrap_or("");
             if before_str == after_str {
@@ -555,11 +603,13 @@ impl EventStore {
             bail!("No checkpoint found for {}", file_path.display());
         };
         if existed_before != 0 {
-            let text = before_content.unwrap_or_default();
-            if let Some(parent) = file_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(file_path, text.as_bytes())?;
+            let Some(text) = before_content else {
+                bail!(
+                    "Checkpoint for '{}' has no before_content snapshot; refusing to restore an empty file over it.",
+                    file_path.display()
+                );
+            };
+            harness_protocol::fsutil::write_atomic(file_path, text.as_bytes())?;
         } else if file_path.exists() {
             std::fs::remove_file(file_path)?;
         }
@@ -597,23 +647,35 @@ impl EventStore {
         };
 
         if matches!(mode, RewindMode::Workspace | RewindMode::Both) {
+            // Each file is restored atomically. The set as a whole cannot be: when a file
+            // cannot be written, say exactly which ones were already restored and which were
+            // left untouched instead of failing with the workspace in an unexplained mix.
+            let mut restored: Vec<String> = Vec::new();
+            let mut skipped = Vec::new();
+            let mut outcome = Ok(());
             for (path, existed_before, before_content) in &to_restore {
-                if *existed_before {
-                    let Some(content) = before_content.as_deref() else {
-                        anyhow::bail!(
-                            "Checkpoint for '{}' is missing before_content snapshot; aborting rewind to prevent data loss.",
-                            path.display()
+                let step =
+                    restore_checkpoint_file(path, *existed_before, before_content.as_deref());
+                match step {
+                    Ok(()) => restored.push(path.display().to_string()),
+                    Err(e) => {
+                        skipped.extend(
+                            to_restore
+                                .iter()
+                                .skip(restored.len())
+                                .map(|(p, _, _)| p.display().to_string()),
                         );
-                    };
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
+                        outcome = Err(e);
+                        break;
                     }
-                    std::fs::write(path, content.as_bytes())
-                        .with_context(|| format!("failed to restore {}", path.display()))?;
-                } else if path.exists() {
-                    std::fs::remove_file(path)
-                        .with_context(|| format!("failed to remove {}", path.display()))?;
                 }
+            }
+            if let Err(e) = outcome {
+                bail!(
+                    "Rewind aborted, nothing was truncated in the conversation. Already restored: [{}]. Left untouched: [{}]. Cause: {e}",
+                    restored.join(", "),
+                    skipped.join(", ")
+                );
             }
         }
 
@@ -826,6 +888,37 @@ pub fn active_surface_events(events: &[SessionEvent]) -> Vec<&SessionEvent> {
     out
 }
 
+/// Checkpoint text as shown in diff views: BOM stripped, every line ending turned into `\n`.
+/// A byte-order mark or a `\r` in a line would otherwise show up as noise in every line.
+fn display_text(on_disk: &str) -> String {
+    let (_, _, lf) = harness_tools::edit_matchers::decode_preserve_format(on_disk.as_bytes())
+        .unwrap_or((false, false, on_disk.to_owned()));
+    lf
+}
+
+/// Puts one file back to its checkpointed state (`existed_before == false`: it did not exist
+/// and must be removed). The write is atomic, so a failure never leaves a half-restored file.
+fn restore_checkpoint_file(
+    path: &Path,
+    existed_before: bool,
+    before_content: Option<&str>,
+) -> Result<()> {
+    if existed_before {
+        let Some(content) = before_content else {
+            bail!(
+                "checkpoint for '{}' is missing before_content snapshot; aborting rewind to prevent data loss",
+                path.display()
+            );
+        };
+        harness_protocol::fsutil::write_atomic(path, content.as_bytes())
+            .with_context(|| format!("failed to restore {}", path.display()))
+    } else if path.exists() {
+        std::fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))
+    } else {
+        Ok(())
+    }
+}
+
 /// Canonical deterministic tool-result serializer shared between live runs and replay
 /// (OpenFox KV-cache preservation invariant).
 #[must_use]
@@ -984,6 +1077,125 @@ mod tests {
         let fixed = store.recover_dangling_tool_calls(&sess.id).unwrap();
         assert_eq!(fixed, 1);
         assert_eq!(store.recover_dangling_tool_calls(&sess.id).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn rewind_restores_files_byte_for_byte() {
+        let ws = std::env::temp_dir().join(format!("rh_store_bytes_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let file = ws.join("windows.txt");
+        let original = "\u{FEFF}first\r\nsecond\r\n";
+        std::fs::write(&file, original).unwrap();
+
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let sess = store.create_session(&ws, "Main", None).unwrap();
+        let ev = store
+            .append_event(
+                &sess.id,
+                SurfaceOp::Append,
+                EventPayload::UserMessage {
+                    text: "edit".to_owned(),
+                    hidden: false,
+                },
+            )
+            .unwrap();
+        let cp = store
+            .record_checkpoint(
+                &sess.id,
+                ev.seq,
+                "edit windows.txt",
+                &file,
+                true,
+                Some(original),
+                Some("\u{FEFF}first\r\nSECOND\r\n"),
+            )
+            .unwrap();
+        std::fs::write(&file, "\u{FEFF}first\r\nSECOND\r\n").unwrap();
+
+        // Diff views work on normalized text and never show the BOM or the `\r`.
+        let diffs = store.session_diffs(&sess.id, &ws).unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert!(
+            !diffs[0].unified_diff.contains('\r'),
+            "{:.?}",
+            diffs[0].unified_diff
+        );
+        assert!(!diffs[0].unified_diff.contains('\u{FEFF}'));
+        assert_eq!(diffs[0].removed_lines, 1);
+        assert_eq!(diffs[0].added_lines, 1);
+
+        store.rewind(&sess.id, cp, RewindMode::Workspace).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn forked_checkpoint_events_point_at_the_branch_checkpoints() {
+        let ws = std::env::temp_dir().join(format!("rh_store_fork_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let sess = store.create_session(&ws, "Main", None).unwrap();
+        let ev = store
+            .append_event(
+                &sess.id,
+                SurfaceOp::Append,
+                EventPayload::UserMessage {
+                    text: "edit".to_owned(),
+                    hidden: false,
+                },
+            )
+            .unwrap();
+        let cp = store
+            .record_checkpoint(
+                &sess.id,
+                ev.seq,
+                "edit a.txt",
+                &ws.join("a.txt"),
+                true,
+                Some("a"),
+                Some("b"),
+            )
+            .unwrap();
+        store
+            .append_event(
+                &sess.id,
+                SurfaceOp::MetadataOnly,
+                EventPayload::CheckpointCreated {
+                    checkpoint_id: cp,
+                    label: "edit a.txt".to_owned(),
+                    files: vec![ws.join("a.txt")],
+                },
+            )
+            .unwrap();
+
+        let branch = store.fork_session(&sess.id, 2, Some("Branch")).unwrap();
+        let branch_checkpoints: Vec<i64> = store
+            .list_checkpoints(&branch.id)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let referenced = store
+            .load_events(&branch.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                EventPayload::CheckpointCreated { checkpoint_id, .. } => Some(checkpoint_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(referenced, branch_checkpoints);
+        assert_ne!(referenced, vec![cp]);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn loading_an_unknown_session_is_an_error() {
+        let ws = std::env::temp_dir().join(format!("rh_store_missing_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        assert!(store.load_events("does-not-exist").is_err());
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

@@ -4,14 +4,15 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 use tokio::sync::Mutex;
+
+/// Largest file the CAS checks read back into memory (same ceiling as `read_file`).
+const MAX_VALIDATED_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Recorded file state used for CAS read-before-edit and stale-file guards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileObservation {
     pub sha256: String,
-    pub mtime: Option<SystemTime>,
     pub existed: bool,
 }
 
@@ -160,15 +161,13 @@ impl FileTracker {
         Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
     }
 
-    /// Records the current file bytes/mtime after a `read_file`, `edit_file`, or `write_file`.
+    /// Records the current file bytes after a `read_file`, `edit_file`, or `write_file`.
     pub fn observe_bytes(&self, path: &Path, bytes: &[u8]) {
         let key = canonical_key(path);
-        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         self.observations.write().insert(
             key,
             FileObservation {
                 sha256: sha256_hex(bytes),
-                mtime,
                 existed: true,
             },
         );
@@ -181,23 +180,16 @@ impl FileTracker {
             key,
             FileObservation {
                 sha256: String::new(),
-                mtime: None,
                 existed: false,
             },
         );
     }
 
-    /// Returns true if the file has already been read/observed in this session.
-    #[must_use]
-    pub fn is_observed(&self, path: &Path) -> bool {
+    /// Checks whether `edit_file` can safely mutate `path` (CAS read-before-edit & stale-file
+    /// check) and hands back the file's current bytes so the caller need not read them twice.
+    pub fn validate_for_edit(&self, path: &Path) -> Result<Vec<u8>> {
         let key = canonical_key(path);
-        self.observations.read().contains_key(&key)
-    }
-
-    /// Checks whether `edit_file` can safely mutate `path` (CAS read-before-edit & stale-file check).
-    pub fn validate_for_edit(&self, path: &Path) -> Result<()> {
-        let key = canonical_key(path);
-        let obs = self.observations.read().get(&key).cloned().ok_or_else(|| {
+        let obs = self.observation(&key).ok_or_else(|| {
             anyhow::anyhow!(
                 "FS_NOT_OBSERVED: Read '{}' with `read_file` before editing it.",
                 path.display()
@@ -212,50 +204,47 @@ impl FileTracker {
                 path.display()
             );
         }
-        let current_bytes =
-            std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-        let current_hash = sha256_hex(&current_bytes);
-        if obs.sha256 != current_hash {
+        let current_bytes = read_capped(path)?;
+        if obs.sha256 != sha256_hex(&current_bytes) {
             bail!(
                 "FS_STALE: '{}' was modified externally since last read. Call `read_file` again before editing.",
                 path.display()
             );
         }
-        Ok(())
+        Ok(current_bytes)
     }
 
-    /// Checks whether `write_file` can safely create or overwrite `path`.
-    pub fn validate_for_write(&self, path: &Path) -> Result<()> {
+    /// Checks whether `write_file` can safely create or overwrite `path`, returning the file's
+    /// current bytes (`None` when it does not exist yet).
+    pub fn validate_for_write(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         if !path.exists() {
-            return Ok(());
+            return Ok(None);
         }
         let key = canonical_key(path);
-        let obs = self
-            .observations
-            .read()
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "FS_NOT_OBSERVED: Existing file '{}' must be read with `read_file` before overwriting.",
-                    path.display()
-                )
-            })?;
+        let obs = self.observation(&key).ok_or_else(|| {
+            anyhow::anyhow!(
+                "FS_NOT_OBSERVED: Existing file '{}' must be read with `read_file` before overwriting.",
+                path.display()
+            )
+        })?;
         if !obs.existed {
             bail!(
                 "FS_STALE: '{}' was created externally since it was last checked.",
                 path.display()
             );
         }
-        let current_bytes =
-            std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        let current_bytes = read_capped(path)?;
         if sha256_hex(&current_bytes) != obs.sha256 {
             bail!(
                 "FS_STALE: '{}' changed on disk since last read. Read it again before overwriting.",
                 path.display()
             );
         }
-        Ok(())
+        Ok(Some(current_bytes))
+    }
+
+    fn observation(&self, key: &Path) -> Option<FileObservation> {
+        self.observations.read().get(key).cloned()
     }
 
     /// Clears all recorded observations and per-path locks (e.g., on session switch).
@@ -263,6 +252,21 @@ impl FileTracker {
         self.observations.write().clear();
         self.locks.write().clear();
     }
+}
+
+/// Reads a file the CAS checks are about to hash, refusing anything too large to handle.
+fn read_capped(path: &Path) -> Result<Vec<u8>> {
+    let len = std::fs::metadata(path)
+        .with_context(|| format!("failed to stat {}", path.display()))?
+        .len();
+    if len > MAX_VALIDATED_FILE_BYTES {
+        bail!(
+            "File '{}' is too large to edit safely ({} bytes > {MAX_VALIDATED_FILE_BYTES} byte limit).",
+            path.display(),
+            len
+        );
+    }
+    std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))
 }
 
 #[cfg(test)]

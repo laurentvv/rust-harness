@@ -1,9 +1,19 @@
+use harness_llama::KillOnCloseJob;
 use harness_protocol::{ExternalHookConfig, HookPhase};
 use harness_tools::ToolOutput;
+use harness_tools::powershell::{UTF8_OUTPUT_PREFIX, secret_env_keys};
 use serde_json::Value;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Longest prefix of stdout (and of stderr) kept from one hook run; the rest is drained but discarded.
+const MAX_HOOK_OUTPUT_BYTES: usize = 8_000;
+/// Time allowed for the pipes to reach EOF once the hook process itself has exited.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Decision returned by a `PreToolUse` hook (inspired by `harness2` in-loop hooks).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +96,7 @@ impl ExternalCommandHook {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            &self.cfg.command,
+            &format!("{UTF8_OUTPUT_PREFIX}{}", self.cfg.command),
         ])
         .current_dir(&self.workspace)
         .stdin(Stdio::null())
@@ -100,16 +110,9 @@ impl ExternalCommandHook {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        for (key, _) in std::env::vars() {
-            let upper = key.to_ascii_uppercase();
-            if upper.contains("KEY")
-                || upper.contains("SECRET")
-                || upper.contains("TOKEN")
-                || upper.contains("PASSWORD")
-                || upper.contains("CREDENTIAL")
-            {
-                cmd.env_remove(&key);
-            }
+        // Same secret scrubbing as the agent's own shells: hooks are project code too.
+        for key in secret_env_keys() {
+            cmd.env_remove(key);
         }
 
         let mut args_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_owned());
@@ -131,36 +134,39 @@ impl ExternalCommandHook {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn hook `{}`: {e}", self.cfg.name))?;
-        let timeout = Duration::from_secs(self.cfg.timeout_secs.clamp(1, 60));
-        let deadline = Instant::now() + timeout;
-
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!(
-                            "hook `{}` timed out after {}s",
-                            self.cfg.name,
-                            timeout.as_secs()
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    return Err(format!("hook `{}` wait error: {e}", self.cfg.name));
-                }
-            }
+        // Kill-on-close job: once this call returns (timeout included), nothing the hook spawned
+        // outlives it.
+        let job = KillOnCloseJob::new().ok();
+        if let (Some(job), pid) = (&job, child.id()) {
+            let _ = job.assign_pid(pid);
         }
+        // Both pipes are drained concurrently on their own threads: a hook that fills a pipe
+        // buffer would otherwise block forever on a parent that only reads after exit.
+        let stdout = PipeDrain::start(child.stdout.take());
+        let stderr = PipeDrain::start(child.stderr.take());
 
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("hook `{}` output error: {e}", self.cfg.name))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let timeout = Duration::from_secs(self.cfg.timeout_secs.clamp(1, 60));
+        let status = match wait_for_exit(&mut child, Instant::now() + timeout) {
+            HookExit::Exited(status) => status,
+            HookExit::TimedOut => {
+                abort_hook(job, &mut child);
+                return Err(format!(
+                    "hook `{}` timed out after {}s",
+                    self.cfg.name,
+                    timeout.as_secs()
+                ));
+            }
+            HookExit::WaitFailed(e) => {
+                abort_hook(job, &mut child);
+                return Err(format!("hook `{}` wait error: {e}", self.cfg.name));
+            }
+        };
+        // The readers stop at EOF; a grandchild that inherited the pipes must not stall the agent.
+        let stdout = stdout.finish();
+        let stderr = stderr.finish();
+
+        let stdout = String::from_utf8_lossy(&stdout).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
         let mut combined = match (stdout.is_empty(), stderr.is_empty()) {
             (false, false) => format!("{stdout}\n{stderr}"),
             (false, true) => stdout,
@@ -175,7 +181,78 @@ impl ExternalCommandHook {
             combined.truncate(end);
             combined.push('…');
         }
-        Ok((output.status.success(), combined))
+        Ok((status.success(), combined))
+    }
+}
+
+/// Outcome of waiting for a hook process with a deadline.
+enum HookExit {
+    Exited(ExitStatus),
+    TimedOut,
+    WaitFailed(std::io::Error),
+}
+
+fn wait_for_exit(child: &mut Child, deadline: Instant) -> HookExit {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return HookExit::Exited(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => return HookExit::TimedOut,
+            Err(e) => return HookExit::WaitFailed(e),
+        }
+    }
+}
+
+/// Terminates a hook that is past its deadline: dropping the job takes the whole process tree
+/// down with it, so grandchildren left behind by the hook cannot keep running either.
+fn abort_hook(job: Option<KillOnCloseJob>, child: &mut Child) {
+    drop(job);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Drains one pipe of a hook process on a dedicated thread, keeping a bounded prefix of it.
+struct PipeDrain {
+    buffer: Arc<Mutex<Vec<u8>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PipeDrain {
+    fn start<R: Read + Send + 'static>(pipe: Option<R>) -> Self {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let thread = pipe.map(|mut pipe| {
+            let buffer = Arc::clone(&buffer);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8_192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut kept = buffer.lock().unwrap_or_else(|e| e.into_inner());
+                            let room = MAX_HOOK_OUTPUT_BYTES.saturating_sub(kept.len());
+                            kept.extend_from_slice(&chunk[..n.min(room)]);
+                        }
+                    }
+                }
+            })
+        });
+        Self { buffer, thread }
+    }
+
+    /// Waits up to `DRAIN_GRACE` for EOF, then returns whatever was captured so far.
+    fn finish(self) -> Vec<u8> {
+        let deadline = Instant::now() + DRAIN_GRACE;
+        if let Some(thread) = &self.thread {
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        self.buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -257,5 +334,72 @@ mod tests {
         let mut out = ToolOutput::ok("edited".to_owned());
         hooks[2].post_tool_use("edit_file", &json!({"path": "a.rs"}), &mut out);
         assert!(out.content.contains("[Hook post-check]: checked:edit_file"));
+    }
+
+    fn hook(phase: HookPhase, command: &str, timeout_secs: u64) -> ExternalCommandHook {
+        ExternalCommandHook {
+            workspace: std::env::temp_dir(),
+            cfg: ExternalHookConfig {
+                name: "test-hook".to_owned(),
+                phase,
+                tool_pattern: "*".to_owned(),
+                command: command.to_owned(),
+                timeout_secs,
+            },
+        }
+    }
+
+    #[test]
+    fn hook_with_large_output_does_not_deadlock() {
+        // ~1.6 MB on stdout, far beyond any pipe buffer: a parent that only reads after exit
+        // would wait forever for a child blocked on a full pipe.
+        let hook = hook(
+            HookPhase::PreToolUse,
+            "16000 | ForEach-Object { 'x' * 100 }",
+            30,
+        );
+        let started = Instant::now();
+        assert_eq!(
+            hook.pre_tool_use("read_file", &json!({})),
+            HookDecision::Allow
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "hook must not stall on a full pipe"
+        );
+    }
+
+    #[test]
+    fn hook_output_is_utf8_and_capped() {
+        let hook = hook(HookPhase::PostToolUse, "Write-Output ('éàç' * 3000)", 30);
+        let mut out = ToolOutput::ok("done".to_owned());
+        hook.post_tool_use("edit_file", &json!({"path": "a.rs"}), &mut out);
+        let annotation = out
+            .content
+            .strip_prefix("done\n\n[Hook test-hook]: ")
+            .expect("hook annotation");
+        assert!(
+            annotation.starts_with('é'),
+            "accents must survive the pipe: {annotation:?}"
+        );
+        assert!(annotation.ends_with('…'));
+        assert!(
+            annotation.chars().count() <= 2_001,
+            "annotation not capped: {}",
+            annotation.len()
+        );
+    }
+
+    #[test]
+    fn hook_timeout_fails_closed_promptly() {
+        let hook = hook(HookPhase::PreToolUse, "Start-Sleep -Seconds 30", 1);
+        let started = Instant::now();
+        match hook.pre_tool_use("read_file", &json!({})) {
+            HookDecision::Deny(reason) => {
+                assert!(reason.contains("timed out after 1s"), "{reason}")
+            }
+            HookDecision::Allow => panic!("expected the hook to time out"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

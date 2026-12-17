@@ -220,6 +220,7 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                     {
                         state.show_command_palette = true;
                         state.palette_query.clear();
+                        state.palette_just_opened = true;
                     }
 
                     ui.separator();

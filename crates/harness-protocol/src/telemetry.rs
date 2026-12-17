@@ -28,6 +28,9 @@ pub struct LlamaProps {
 pub struct ContextBreakdown {
     pub system_tokens: usize,
     pub agents_tokens: usize,
+    /// `<project-memory>` section of Node 0 (MEMORY.md) — counted separately but always part
+    /// of the prompt, so the compaction thresholds see its full size.
+    pub memory_tokens: usize,
     pub skills_tokens: usize,
     pub conversation_tokens: usize,
     pub tool_results_tokens: usize,
@@ -38,6 +41,7 @@ impl ContextBreakdown {
     pub fn total(&self) -> usize {
         self.system_tokens
             + self.agents_tokens
+            + self.memory_tokens
             + self.skills_tokens
             + self.conversation_tokens
             + self.tool_results_tokens

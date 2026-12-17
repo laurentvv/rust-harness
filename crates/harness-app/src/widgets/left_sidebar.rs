@@ -225,12 +225,11 @@ fn show_sessions_tab(ui: &mut egui::Ui, state: &mut UiState) {
                                 |ui| {
                                     if ui
                                         .small_button(regular::TRASH)
-                                        .on_hover_text("Supprimer la session")
+                                        .on_hover_text("Supprimer la session (2 clics)")
                                         .clicked()
                                     {
-                                        state.send_cmd(UiCommand::DeleteSession {
-                                            session_id: sess.id.clone(),
-                                        });
+                                        // One misclick must not destroy a session forever.
+                                        state.confirm_delete_session(&sess.id);
                                     }
                                 },
                             );

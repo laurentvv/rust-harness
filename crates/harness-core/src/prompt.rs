@@ -9,6 +9,7 @@ pub struct PromptAssembly {
     pub sections: BTreeMap<String, String>,
     pub system_tokens: usize,
     pub agents_tokens: usize,
+    pub memory_tokens: usize,
     pub skills_tokens: usize,
 }
 
@@ -105,14 +106,21 @@ pub fn assemble_system_prompt(
     // 1. Optional AGENTS.md (workspace guidance)
     let agents_path = workspace.join("AGENTS.md");
     let mut agents_text = String::new();
-    if agents_path.exists()
-        && let Ok(raw) = std::fs::read_to_string(&agents_path)
-    {
-        let clipped = clip_chars(&raw, budget_left / 2);
-        budget_left = budget_left.saturating_sub(clipped.chars().count());
-        if !clipped.is_empty() {
-            agents_text = format!("<workspace-agents>\n{clipped}\n</workspace-agents>");
-            sections.insert("agents".to_owned(), agents_text.clone());
+    if agents_path.exists() {
+        match std::fs::read_to_string(&agents_path) {
+            Ok(raw) => {
+                let clipped = clip_chars(&raw, budget_left / 2);
+                budget_left = budget_left.saturating_sub(clipped.chars().count());
+                if !clipped.is_empty() {
+                    agents_text = format!("<workspace-agents>\n{clipped}\n</workspace-agents>");
+                    sections.insert("agents".to_owned(), agents_text.clone());
+                }
+            }
+            // Node 0 silently diverging from disk would be invisible: say so.
+            Err(e) => tracing::warn!(
+                "AGENTS.md exists but could not be read ({}): {e}",
+                agents_path.display()
+            ),
         }
     }
 
@@ -171,11 +179,15 @@ pub fn assemble_system_prompt(
         }
     }
 
+    let memory_tokens = sections
+        .get("memory")
+        .map_or(0, |text| estimate_tokens(text));
     PromptAssembly {
         system_prompt: full,
         sections,
         system_tokens: estimate_tokens(&core),
         agents_tokens: estimate_tokens(&agents_text),
+        memory_tokens,
         skills_tokens: estimate_tokens(&skills_text),
     }
 }

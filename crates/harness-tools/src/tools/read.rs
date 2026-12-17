@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 
 const DEFAULT_LIMIT_LINES: usize = 400;
-const MAX_LINE_BYTES: usize = 32 * 1024;
+/// Cumulative size of the numbered lines handed back before the tail is cut off.
+const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_FILE_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 pub struct ReadFileTool;
@@ -79,9 +80,8 @@ impl Tool for ReadFileTool {
                 .await
                 .with_context(|| format!("failed to read {}", resolved.display()))?;
 
-            // Binary check (NUL byte in first 8 KiB).
-            let probe = &bytes[..bytes.len().min(8192)];
-            if probe.contains(&0) {
+            // Binary check: a NUL anywhere means this is not text the model should edit.
+            if bytes.contains(&0) {
                 bail!(
                     "File '{}' appears to be binary ({} bytes) and cannot be read as UTF-8 text.",
                     resolved.display(),
@@ -105,7 +105,7 @@ impl Tool for ReadFileTool {
                 }
                 if selected.len() < limit && !hit_byte_cap {
                     let formatted = format!("{total_lines:>4} | {line}");
-                    if bytes_emitted + formatted.len() > MAX_LINE_BYTES && !selected.is_empty() {
+                    if bytes_emitted + formatted.len() > MAX_OUTPUT_BYTES && !selected.is_empty() {
                         hit_byte_cap = true;
                         continue;
                     }
@@ -116,6 +116,10 @@ impl Tool for ReadFileTool {
 
             // Record observation only after UTF-8 validation succeeded.
             ctx.tracker.observe_bytes(&resolved, &bytes);
+
+            if offset > total_lines {
+                bail!("Offset {offset} is past the end of the file ({total_lines} lines).");
+            }
 
             let rel = resolved
                 .strip_prefix(&ctx.workspace)

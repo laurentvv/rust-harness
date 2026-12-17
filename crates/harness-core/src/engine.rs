@@ -16,8 +16,8 @@ use harness_llama::{
 };
 use harness_protocol::{
     AgentUpdate, AppConfig, ApprovalDecision, ApprovalMode, ApprovalRequest, CriterionItem,
-    EventPayload, FinishReason, LlamaMetrics, LlamaServerState, StreamDelta, SurfaceOp, TodoItem,
-    TokenUsage, ToolCallRecord, ToolResultRecord, UiCommand,
+    EventPayload, FinishReason, LlamaMetrics, LlamaServerState, ProjectConfigOverride, StreamDelta,
+    SurfaceOp, TodoItem, TokenUsage, ToolCallRecord, ToolResultRecord, UiCommand,
 };
 use harness_tools::{
     BackgroundJobManager, CheckpointSink, FileTracker, MetadataSink, SpillPolicy, ToolContext,
@@ -26,11 +26,12 @@ use harness_tools::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -46,23 +47,18 @@ struct Inbox {
 
 struct PauseGate {
     paused: AtomicBool,
-    notify: Notify,
 }
 
 impl PauseGate {
     fn new() -> Self {
         Self {
             paused: AtomicBool::new(false),
-            notify: Notify::new(),
         }
     }
 
     fn toggle(&self) -> bool {
         let now = !self.paused.load(Ordering::SeqCst);
         self.paused.store(now, Ordering::SeqCst);
-        if !now {
-            self.notify.notify_waiters();
-        }
         now
     }
 
@@ -72,9 +68,6 @@ impl PauseGate {
 
     fn set_paused(&self, p: bool) {
         self.paused.store(p, Ordering::SeqCst);
-        if !p {
-            self.notify.notify_waiters();
-        }
     }
 }
 
@@ -172,6 +165,17 @@ pub struct AgentEngine {
     goal_state: Option<(String, u32, u32, u32)>, // (objective, round, max_rounds, stalled_turns)
     subagent_depth: u8,
     subagent_read_only: bool,
+    /// Commands that interrupted the active turn because they need the idle engine (session
+    /// switch, rewind, new prompt…), replayed in order as soon as the turn has unwound.
+    pending_after_turn: VecDeque<UiCommand>,
+    /// Set when `Shutdown` was received (or the UI dropped its command channel) while a turn was
+    /// active, so the clean shutdown happens right after that turn unwinds.
+    shutdown_requested: bool,
+    /// Last content written to (or read from) the global config file: the reference for every
+    /// value a project override replaces, so those values never leak into the global file.
+    global_config: AppConfig,
+    /// Trusted `.rust-harness/config.toml` of the current workspace, if any.
+    project_override: Option<ProjectConfigOverride>,
 }
 
 impl AgentEngine {
@@ -184,6 +188,7 @@ impl AgentEngine {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (raw_ui_tx, mut raw_ui_rx) = mpsc::unbounded_channel();
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+        let panic_ui_tx = ui_tx.clone();
 
         // Bridge channel that calls `ctx.request_repaint()` when an update arrives for the UI.
         tokio::spawn(async move {
@@ -196,9 +201,42 @@ impl AgentEngine {
         });
 
         let mut engine = Self::new(workspace, config, raw_ui_tx)?;
-        let join_handle = tokio::spawn(async move {
+        let engine_task = tokio::spawn(async move {
             engine.run(cmd_rx).await;
         });
+        // A panic inside the engine must not leave the UI waiting on a dead task forever: the
+        // supervisor surfaces it and clears the busy state. The handle given to the UI resolves
+        // when the engine is done, panic or not.
+        let join_handle = {
+            tokio::spawn(async move {
+                if let Err(err) = engine_task.await
+                    && err.is_panic()
+                {
+                    let payload = err.into_panic();
+                    let detail = payload
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| payload.downcast_ref::<&str>().copied());
+                    error!(
+                        "Agent engine panicked: {}",
+                        detail.unwrap_or("unknown panic")
+                    );
+                    let _ = panic_ui_tx.send(AgentUpdate::AgentBusy {
+                        busy: false,
+                        paused: false,
+                        queued_steer: 0,
+                        queued_followup: 0,
+                    });
+                    let _ = panic_ui_tx.send(AgentUpdate::Toast {
+                        message: format!(
+                            "Le moteur de l'agent s'est arrêté sur une erreur interne ({}) — redémarrez l'application.",
+                            detail.unwrap_or("panique")
+                        ),
+                        is_error: true,
+                    });
+                }
+            })
+        };
 
         Ok(AgentHandle {
             cmd_tx,
@@ -228,7 +266,9 @@ impl AgentEngine {
             s
         };
 
-        let _ = store.recover_dangling_tool_calls(&active_session.id);
+        if let Err(e) = store.recover_dangling_tool_calls(&active_session.id) {
+            tracing::warn!("Failed to recover dangling tool calls at startup: {e}");
+        }
 
         let model_name = config.llama.display_model_name();
         let prompt_assembly =
@@ -255,6 +295,10 @@ impl AgentEngine {
         };
 
         let hooks = build_hooks(&workspace, &config.external_hooks);
+        // The caller hands us the effective config (global values + the workspace's trusted
+        // override, if any); the global file alone holds the values that override replaces.
+        let project_override = config.trusted_project_override(&workspace).ok().flatten();
+        let global_config = AppConfig::load_global().unwrap_or_else(|_| config.clone());
         Ok(Self {
             workspace,
             config,
@@ -286,6 +330,10 @@ impl AgentEngine {
             goal_state: None,
             subagent_depth: 0,
             subagent_read_only: false,
+            pending_after_turn: VecDeque::new(),
+            shutdown_requested: false,
+            global_config,
+            project_override,
         })
     }
 
@@ -322,16 +370,32 @@ impl AgentEngine {
 
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
+            // `Shutdown` and the commands that interrupted a turn are only honoured here, once
+            // no turn is running.
+            if self.shutdown_requested {
+                self.cancel_active_turn();
+                self.llama.stop().await;
+                break;
+            }
+            if let Some(cmd) = self.pending_after_turn.pop_front() {
+                self.handle_command(cmd, &mut cmd_rx).await;
+                continue;
+            }
+
             tokio::select! {
                 _ = tick.tick() => {
                     self.refresh_telemetry().await;
                 }
                 maybe_cmd = cmd_rx.recv() => {
-                    let Some(cmd) = maybe_cmd else { break; };
+                    // A closed channel means the UI is gone: stop llama-server cleanly instead
+                    // of relying on the Job Object to reap it at process exit.
+                    let Some(cmd) = maybe_cmd else {
+                        self.shutdown_requested = true;
+                        continue;
+                    };
                     if matches!(cmd, UiCommand::Shutdown) {
-                        self.cancel_active_turn();
-                        self.llama.stop().await;
-                        break;
+                        self.shutdown_requested = true;
+                        continue;
                     }
                     self.handle_command(cmd, &mut cmd_rx).await;
                 }
@@ -376,9 +440,9 @@ impl AgentEngine {
 
         let base_url = self.config.llama.base_url();
         let current_state = self.llama.state();
-        if matches!(current_state, LlamaServerState::Healthy { .. })
-            || self.llama.probe_health(&base_url).await
-        {
+        // Probe even when the state says Healthy: a dead server must be reflected instead of
+        // freezing stale metrics behind the old short-circuit.
+        if self.llama.probe_health(&base_url).await {
             if !matches!(current_state, LlamaServerState::Healthy { .. }) {
                 let managed = false;
                 let props = harness_llama::props::fetch_props(self.llama.http(), &base_url)
@@ -396,6 +460,9 @@ impl AgentEngine {
                 }
             }
             poll_runtime_metrics(self.llama.http(), &base_url, &mut self.last_metrics).await;
+        } else if matches!(current_state, LlamaServerState::Healthy { .. }) {
+            self.last_metrics.server_state =
+                LlamaServerState::Error("llama-server injoignable (health check KO)".to_owned());
         } else {
             self.last_metrics.server_state = current_state;
         }
@@ -413,6 +480,7 @@ impl AgentEngine {
                 &events,
                 self.prompt_assembly.system_tokens,
                 self.prompt_assembly.agents_tokens,
+                self.prompt_assembly.memory_tokens,
                 self.prompt_assembly.skills_tokens,
                 self.microcompacted,
                 &self.config.context,
@@ -479,6 +547,13 @@ impl AgentEngine {
             tok.cancel();
         }
         self.pause_gate.set_paused(false);
+        // A stopped turn also forgets what was waiting to be said to it: steering and queued
+        // follow-ups belong to the interrupted conversation, not to whatever comes next.
+        {
+            let mut inbox = self.inbox.lock();
+            inbox.steer.clear();
+            inbox.followup.clear();
+        }
         let mut pending = self.pending_approvals.lock();
         for (_, tx) in pending.drain() {
             let _ = tx.send(ApprovalDecision::Reject);
@@ -505,6 +580,7 @@ impl AgentEngine {
             }
             UiCommand::InterruptAndSend { text } => {
                 self.cancel_active_turn();
+                self.anomaly_detector.reset_on_user_input();
                 self.run_prompt_with_followups(text, cmd_rx).await;
             }
             UiCommand::TogglePause => {
@@ -532,29 +608,9 @@ impl AgentEngine {
                 }
                 let _ = self.ui_tx.send(AgentUpdate::ApprovalCleared { request_id });
             }
-            UiCommand::MicrocompactNow => {
-                self.microcompacted = true;
-                self.recompute_context_breakdown();
-                let _ = self
-                    .ui_tx
-                    .send(AgentUpdate::Metrics(self.last_metrics.clone()));
-                let _ = self.ui_tx.send(AgentUpdate::Toast {
-                    message:
-                        "Microcompact appliqué (anciens résultats d'outils masqués dans le prompt)."
-                            .to_owned(),
-                    is_error: false,
-                });
-            }
+            UiCommand::MicrocompactNow => self.microcompact_now(),
             UiCommand::SetAutoCompactEnabled(enabled) => {
-                self.config.context.auto_compact_enabled = enabled;
-                let _ = self.config.save_global();
-                self.recompute_context_breakdown();
-                let _ = self
-                    .ui_tx
-                    .send(AgentUpdate::ConfigSynced(self.config.clone()));
-                let _ = self
-                    .ui_tx
-                    .send(AgentUpdate::Metrics(self.last_metrics.clone()));
+                self.set_auto_compact_enabled(enabled);
             }
             UiCommand::CompactNow => {
                 self.execute_manual_compaction().await;
@@ -567,6 +623,19 @@ impl AgentEngine {
                 match self.store.rewind(&sid, checkpoint_id, mode) {
                     Ok(_) => {
                         self.tracker.clear();
+                        // The conversation rolled back before the reminders that were already
+                        // merged into user messages: re-baseline the section checksums so an
+                        // AGENTS.md / MEMORY.md change gets re-reported on the next turn.
+                        self.prompt_assembly = assemble_system_prompt(
+                            &self.workspace,
+                            &self.config.llama.display_model_name(),
+                            self.config.always_on_max_chars,
+                        );
+                        self.section_tracker = SectionTracker::default();
+                        self.section_tracker
+                            .record_initial(&self.prompt_assembly.sections);
+                        self.microcompacted = false;
+                        self.anomaly_detector.reset_on_user_input();
                         self.emit_full_session_state();
                         let _ = self.ui_tx.send(AgentUpdate::Toast {
                             message: "Rewind effectué avec succès.".to_owned(),
@@ -632,7 +701,7 @@ impl AgentEngine {
                     return;
                 }
                 *self.session_id.lock() = session_id.clone();
-                let _ = self.store.recover_dangling_tool_calls(&session_id);
+                self.recover_dangling(&session_id);
                 self.reset_session_runtime_state();
                 self.emit_full_session_state();
             }
@@ -640,7 +709,11 @@ impl AgentEngine {
                 let sid = self.current_session_id();
                 match self.store.fork_session(&sid, from_seq, title.as_deref()) {
                     Ok(forked) => {
-                        *self.session_id.lock() = forked.id;
+                        let forked_id = forked.id;
+                        *self.session_id.lock() = forked_id.clone();
+                        // A fork can land on a leaf cut mid tool batch (crash): the branch must
+                        // open with a valid call/result pairing.
+                        self.recover_dangling(&forked_id);
                         self.reset_session_runtime_state();
                         self.emit_full_session_state();
                     }
@@ -667,7 +740,9 @@ impl AgentEngine {
                     };
                     match next {
                         Ok(s) => {
-                            *self.session_id.lock() = s.id;
+                            let next_id = s.id;
+                            *self.session_id.lock() = next_id.clone();
+                            self.recover_dangling(&next_id);
                             self.reset_session_runtime_state();
                         }
                         Err(e) => {
@@ -683,14 +758,14 @@ impl AgentEngine {
             }
             UiCommand::SetReasoningEffort(effort) => {
                 self.config.llama.reasoning_effort = effort;
-                let _ = self.config.save_global();
+                self.persist_config();
                 let _ = self
                     .ui_tx
                     .send(AgentUpdate::ConfigSynced(self.config.clone()));
             }
             UiCommand::SetApprovalMode(mode) => {
                 self.config.approval_mode = mode;
-                let _ = self.config.save_global();
+                self.persist_config();
                 let _ = self
                     .ui_tx
                     .send(AgentUpdate::ConfigSynced(self.config.clone()));
@@ -731,34 +806,13 @@ impl AgentEngine {
                 });
             }
             UiCommand::UpdateConfig(new_cfg) => {
-                self.config = *new_cfg;
-                let _ = self.config.save_global();
-                self.last_metrics.context_max_tokens = self.config.llama.ctx_size as usize;
-                self.recompute_context_breakdown();
-                let _ = self
-                    .ui_tx
-                    .send(AgentUpdate::ConfigSynced(self.config.clone()));
-                let _ = self
-                    .ui_tx
-                    .send(AgentUpdate::Metrics(self.last_metrics.clone()));
-                let _ = self.ui_tx.send(AgentUpdate::Toast {
-                    message: "Configuration sauvegardée.".to_owned(),
-                    is_error: false,
-                });
+                self.apply_config(*new_cfg);
             }
             UiCommand::TrustProject {
                 workspace,
                 fingerprint,
             } => {
-                self.config.trusted_project_hashes.insert(fingerprint);
-                let _ = self.config.save_global();
-                if let Ok(merged) = self.config.with_trusted_project_override(&workspace) {
-                    self.config = merged;
-                    self.hooks = build_hooks(&self.workspace, &self.config.external_hooks);
-                    let _ = self
-                        .ui_tx
-                        .send(AgentUpdate::ConfigSynced(self.config.clone()));
-                }
+                self.trust_project(workspace, fingerprint);
             }
             UiCommand::StartGoal {
                 objective,
@@ -802,28 +856,10 @@ impl AgentEngine {
                 self.run_code_review_session(focus, cmd_rx).await;
             }
             UiCommand::KillBackgroundJob { job_id } => {
-                self.bg_jobs.kill(&job_id);
-                let _ = self
-                    .ui_tx
-                    .send(AgentUpdate::BackgroundJobs(self.bg_jobs.list()));
+                self.kill_background_job(&job_id);
             }
             UiCommand::SaveMemory { content } => {
-                let store = MemoryStore::new(&self.workspace);
-                match store.save_memory_md(&content) {
-                    Ok(()) => {
-                        let _ = self.ui_tx.send(AgentUpdate::MemoryLoaded(content));
-                        let _ = self.ui_tx.send(AgentUpdate::Toast {
-                            message: "MEMORY.md sauvegardé.".to_owned(),
-                            is_error: false,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = self.ui_tx.send(AgentUpdate::Toast {
-                            message: format!("Erreur sauvegarde MEMORY.md: {e}"),
-                            is_error: true,
-                        });
-                    }
-                }
+                self.save_memory(content);
             }
             UiCommand::OpenWorkspace(raw_ws) => {
                 let new_ws = dunce::canonicalize(&raw_ws).unwrap_or(raw_ws);
@@ -840,13 +876,8 @@ impl AgentEngine {
                             self.last_compaction_saved_tokens = 0;
                             self.consecutive_compact_failures = 0;
                             self.config.record_recent_workspace(&new_ws);
-                            let _ = self.config.save_global();
-                            // Clear prior workspace's external hooks and re-apply only if the new workspace is trusted.
-                            self.config.external_hooks.clear();
-                            if let Ok(merged) = self.config.with_trusted_project_override(&new_ws) {
-                                self.config = merged;
-                            }
-                            self.hooks = build_hooks(&new_ws, &self.config.external_hooks);
+                            self.rebind_workspace_config(&new_ws);
+                            self.persist_config();
                             let sessions = self.store.list_sessions(&new_ws).unwrap_or_default();
                             let sess = if let Some(first) = sessions.first() {
                                 Ok(first.clone())
@@ -864,7 +895,9 @@ impl AgentEngine {
                                     return;
                                 }
                             };
-                            *self.session_id.lock() = sess.id;
+                            let opened_id = sess.id;
+                            *self.session_id.lock() = opened_id.clone();
+                            self.recover_dangling(&opened_id);
                             self.reset_session_runtime_state();
                             self.prompt_assembly = assemble_system_prompt(
                                 &new_ws,
@@ -899,6 +932,8 @@ impl AgentEngine {
                     });
                 }
             }
+            // `Shutdown` never reaches this dispatcher: `run()` intercepts it before, in or out
+            // of a turn (`request_shutdown`), so there is nothing to do here.
             UiCommand::Shutdown => {}
         }
     }
@@ -961,6 +996,9 @@ impl AgentEngine {
         let client = LlamaClient::new(self.llama.http().clone(), self.config.llama.base_url());
         let tools = self.registry.definitions();
         let cancel = CancellationToken::new();
+        // Park the token where StopTurn/Esc can reach it: a wedged llama-server must not turn
+        // a manual compaction into an unstoppable engine (the whole command loop waits here).
+        self.active_cancel = Some(cancel.clone());
         self.emit_busy_status(true);
         match run_kv_safe_compaction(
             &self.store,
@@ -995,6 +1033,7 @@ impl AgentEngine {
                 });
             }
         }
+        self.active_cancel = None;
         self.emit_busy_status(false);
     }
 
@@ -1022,6 +1061,13 @@ impl AgentEngine {
                     message: format!("Erreur: {e}"),
                     is_error: true,
                 });
+                self.goal_state = None;
+                break;
+            }
+
+            // A command interrupted the turn (or the app is shutting down): it decides what
+            // happens next, so neither a queued follow-up nor a `/goal` round may take over.
+            if self.shutdown_requested || !self.pending_after_turn.is_empty() {
                 self.goal_state = None;
                 break;
             }
@@ -1304,9 +1350,23 @@ impl AgentEngine {
             );
 
             // Dynamic max_tokens clamp (from `openfox`) so we never overflow context_window.
+            // Tool-call arguments and reasoning ride along in the prompt but carry no `content`,
+            // so they must be counted too or the clamp silently overshoots.
             let est_prompt_tokens: usize = messages
                 .iter()
-                .map(|m| estimate_tokens(m.content.as_deref().unwrap_or("")))
+                .map(|m| {
+                    estimate_tokens(m.content.as_deref().unwrap_or(""))
+                        + m.reasoning_content.as_deref().map_or(0, estimate_tokens)
+                        + m.tool_calls.as_deref().map_or(0, |calls| {
+                            calls
+                                .iter()
+                                .map(|c| {
+                                    estimate_tokens(&c.function.name)
+                                        + estimate_tokens(&c.function.arguments)
+                                })
+                                .sum::<usize>()
+                        })
+                })
                 .sum();
             let remaining = max_ctx.saturating_sub(est_prompt_tokens + 512).max(256);
             let mut clamped_max =
@@ -1356,47 +1416,27 @@ impl AgentEngine {
                 let step_cancel = cancel.child_token();
                 let props_snapshot = self.last_metrics.props.clone();
 
-                let stream_res = {
-                    let stream_fut = client.stream_chat(
-                        &call_messages,
-                        &tools,
-                        props_snapshot.as_ref(),
-                        &opts,
-                        step_cancel,
-                        |delta| {
-                            if let StreamAction::Abort { reason, guard } = rep_guard.observe(delta)
-                            {
-                                return StreamAction::Abort { reason, guard };
-                            }
-                            if let StreamAction::Abort { reason, guard } = pat_guard.observe(delta)
-                            {
-                                return StreamAction::Abort { reason, guard };
-                            }
-                            if let StreamAction::Abort { reason, guard } = preflight.observe(delta)
-                            {
-                                return StreamAction::Abort { reason, guard };
-                            }
-                            let _ = ui_tx_stream.send(AgentUpdate::Stream(delta.clone()));
-                            StreamAction::Continue
-                        },
-                    );
-                    tokio::pin!(stream_fut);
-                    loop {
-                        tokio::select! {
-                            res = &mut stream_fut => break res,
-                            maybe_cmd = cmd_rx.recv() => {
-                                match maybe_cmd {
-                                    Some(UiCommand::Shutdown) | None => {
-                                        self.cancel_active_turn();
-                                    }
-                                    Some(cmd) => {
-                                        self.handle_non_blocking_control(cmd);
-                                    }
-                                }
-                            }
+                let stream_fut = client.stream_chat(
+                    &call_messages,
+                    &tools,
+                    props_snapshot.as_ref(),
+                    &opts,
+                    step_cancel,
+                    |delta| {
+                        if let StreamAction::Abort { reason, guard } = rep_guard.observe(delta) {
+                            return StreamAction::Abort { reason, guard };
                         }
-                    }
-                };
+                        if let StreamAction::Abort { reason, guard } = pat_guard.observe(delta) {
+                            return StreamAction::Abort { reason, guard };
+                        }
+                        if let StreamAction::Abort { reason, guard } = preflight.observe(delta) {
+                            return StreamAction::Abort { reason, guard };
+                        }
+                        let _ = ui_tx_stream.send(AgentUpdate::Stream(delta.clone()));
+                        StreamAction::Continue
+                    },
+                );
+                let stream_res = self.stream_with_commands(stream_fut, cmd_rx).await;
 
                 let res = match stream_res {
                     Ok(r) => r,
@@ -1436,6 +1476,10 @@ impl AgentEngine {
                                 self.microcompacted = false;
                                 self.compaction_count += 1;
                                 self.last_compaction_saved_tokens = saved;
+                                // Overflow recovery just proved compaction works again: re-arm
+                                // the auto-compact breaker instead of leaving it tripped for
+                                // the rest of the session.
+                                self.consecutive_compact_failures = 0;
                             }
                             Err(_) => {
                                 if let Ok((_, saved)) = run_deterministic_emergency_compaction(
@@ -1446,6 +1490,7 @@ impl AgentEngine {
                                     self.microcompacted = false;
                                     self.compaction_count += 1;
                                     self.last_compaction_saved_tokens = saved;
+                                    self.consecutive_compact_failures = 0;
                                 }
                             }
                         }
@@ -1740,74 +1785,25 @@ impl AgentEngine {
                 continue;
             }
 
-            let read_only = tool.is_read_only(&tc.arguments)
-                || (tc.name == "delegate_task"
-                    && tc
-                        .arguments
-                        .get("read_only")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false));
-            if self.subagent_read_only && !read_only {
-                prepared.push(PreparedCall::ImmediateError {
-                    tc: tc.clone(),
-                    message: format!(
-                        "Blocked in read-only subagent session: `{}` is mutating.",
-                        tc.name
-                    ),
-                });
-                continue;
-            }
-            if !read_only && matches!(self.config.approval_mode, ApprovalMode::Plan) {
-                prepared.push(PreparedCall::ImmediateError {
-                    tc: tc.clone(),
-                    message: format!(
-                        "Blocked in Plan mode: `{}` is mutating. Switch to Safe/Auto-Edits/YOLO to apply changes.",
-                        tc.name
-                    ),
-                });
-                continue;
-            }
+            // Scheduling flag only: `delegate_task` always runs as a sequential barrier (its
+            // `read_only` argument only tightens the child's policy, it does not make the
+            // delegation itself a read-only phase-1 call — routing it to the parallel batch
+            // would execute the registry stub instead of the orchestrator).
+            let read_only = tool.is_read_only(&tc.arguments);
 
-            // PreToolUse hooks
-            let mut denied_reason = None;
-            for hook in &self.hooks {
-                if let HookDecision::Deny(msg) = hook.pre_tool_use(&tc.name, &tc.arguments) {
-                    denied_reason = Some(msg);
-                    break;
-                }
-            }
-            if let Some(msg) = denied_reason {
-                prepared.push(PreparedCall::ImmediateError {
+            match self
+                .gate_tool_call(sid, tc, read_only, cancel, cmd_rx)
+                .await
+            {
+                Ok(()) => prepared.push(PreparedCall::Ready {
                     tc: tc.clone(),
-                    message: format!("Hook denied `{}`: {msg}", tc.name),
-                });
-                continue;
+                    read_only,
+                }),
+                Err(message) => prepared.push(PreparedCall::ImmediateError {
+                    tc: tc.clone(),
+                    message,
+                }),
             }
-
-            // Approval gate (fail-closed)
-            let needs_approval = tool.requires_approval(&tc.arguments, self.config.approval_mode)
-                && !self.session_allowed_tools.contains(&tc.name);
-            if needs_approval {
-                let decision = self.request_user_approval(sid, tc, cancel, cmd_rx).await;
-                match decision {
-                    ApprovalDecision::AllowOnce => {}
-                    ApprovalDecision::AllowSession => {
-                        self.session_allowed_tools.insert(tc.name.clone());
-                    }
-                    ApprovalDecision::Reject => {
-                        prepared.push(PreparedCall::ImmediateError {
-                            tc: tc.clone(),
-                            message: format!("User rejected `{}` execution.", tc.name),
-                        });
-                        continue;
-                    }
-                }
-            }
-
-            prepared.push(PreparedCall::Ready {
-                tc: tc.clone(),
-                read_only,
-            });
         }
 
         // Phase 2: Execute consecutive read-only runs in parallel (max 6) and mutating tools as barriers.
@@ -1942,6 +1938,59 @@ impl AgentEngine {
                     hidden: true,
                 },
             );
+        }
+    }
+
+    /// Policy gate every tool call goes through, orchestrator and subagents alike: mutating
+    /// calls are refused in a read-only subagent and in Plan mode, `PreToolUse` hooks run next,
+    /// and whatever still needs approval asks the user (fail-closed). `Err` carries the message
+    /// reported to the model in place of the tool result.
+    async fn gate_tool_call(
+        &mut self,
+        sid: &str,
+        tc: &ToolCallRecord,
+        read_only: bool,
+        cancel: &CancellationToken,
+        cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
+    ) -> Result<(), String> {
+        if self.subagent_read_only && !read_only {
+            return Err(format!(
+                "Blocked in read-only subagent session: `{}` is mutating.",
+                tc.name
+            ));
+        }
+        if !read_only && matches!(self.config.approval_mode, ApprovalMode::Plan) {
+            return Err(format!(
+                "Blocked in Plan mode: `{}` is mutating. Switch to Safe/Auto-Edits/YOLO to apply changes.",
+                tc.name
+            ));
+        }
+        for hook in &self.hooks {
+            if let HookDecision::Deny(msg) = hook.pre_tool_use(&tc.name, &tc.arguments) {
+                return Err(format!("Hook denied `{}`: {msg}", tc.name));
+            }
+        }
+        let needs_approval = !read_only
+            && !self.session_allowed_tools.contains(&tc.name)
+            && self.registry.get(&tc.name).is_some_and(|tool| {
+                tool.requires_approval(&tc.arguments, self.config.approval_mode)
+            });
+        if !needs_approval {
+            return Ok(());
+        }
+        if self.subagent_depth > 0 {
+            let _ = self.ui_tx.send(AgentUpdate::SubagentProgress(Some(format!(
+                "Sous-agent · approbation requise pour `{}`",
+                tc.name
+            ))));
+        }
+        match self.request_user_approval(sid, tc, cancel, cmd_rx).await {
+            ApprovalDecision::AllowOnce => Ok(()),
+            ApprovalDecision::AllowSession => {
+                self.session_allowed_tools.insert(tc.name.clone());
+                Ok(())
+            }
+            ApprovalDecision::Reject => Err(format!("User rejected `{}` execution.", tc.name)),
         }
     }
 
@@ -2143,38 +2192,23 @@ impl AgentEngine {
             let mut preflight =
                 MidStreamPreflight::new(self.workspace.clone(), Arc::clone(&self.tracker));
 
-            let stream_res = {
-                let stream_fut = client.stream_chat(
-                    &call_messages,
-                    &tools,
-                    props_snapshot.as_ref(),
-                    &opts,
-                    step_cancel,
-                    |delta| {
-                        if let StreamAction::Abort { reason, guard } = rep_guard.observe(delta) {
-                            return StreamAction::Abort { reason, guard };
-                        }
-                        if let StreamAction::Abort { reason, guard } = pat_guard.observe(delta) {
-                            return StreamAction::Abort { reason, guard };
-                        }
-                        preflight.observe(delta)
-                    },
-                );
-                tokio::pin!(stream_fut);
-                loop {
-                    tokio::select! {
-                        res = &mut stream_fut => break res,
-                        maybe_cmd = cmd_rx.recv() => {
-                            match maybe_cmd {
-                                Some(UiCommand::Shutdown) | None => {
-                                    self.cancel_active_turn();
-                                }
-                                Some(cmd) => self.handle_non_blocking_control(cmd),
-                            }
-                        }
+            let stream_fut = client.stream_chat(
+                &call_messages,
+                &tools,
+                props_snapshot.as_ref(),
+                &opts,
+                step_cancel,
+                |delta| {
+                    if let StreamAction::Abort { reason, guard } = rep_guard.observe(delta) {
+                        return StreamAction::Abort { reason, guard };
                     }
-                }
-            };
+                    if let StreamAction::Abort { reason, guard } = pat_guard.observe(delta) {
+                        return StreamAction::Abort { reason, guard };
+                    }
+                    preflight.observe(delta)
+                },
+            );
+            let stream_res = self.stream_with_commands(stream_fut, cmd_rx).await;
 
             let res = match stream_res {
                 Ok(r) => r,
@@ -2258,21 +2292,33 @@ impl AgentEngine {
                     continue;
                 };
                 let is_ro = tool.is_read_only(&child_tc.arguments);
-                let out = if child_tc.name == "delegate_task" {
-                    ToolOutput::err("Recursive `delegate_task` is disabled inside a subagent.")
-                } else if read_only && !is_ro {
-                    ToolOutput::err(format!(
-                        "Blocked in read-only subagent: `{}` is mutating.",
-                        child_tc.name
-                    ))
+                // Same policy as the orchestrator: a subagent inherits Plan mode, the project's
+                // PreToolUse/PostToolUse hooks and the fail-closed approval prompt.
+                let blocked = if child_tc.name == "delegate_task" {
+                    Some("Recursive `delegate_task` is disabled inside a subagent.".to_owned())
                 } else if res.finish_reason == FinishReason::PreflightAborted
-                    && let Some((_, ref reason)) = res.abort_guard
+                    && let Some((_, reason)) = &res.abort_guard
                 {
-                    ToolOutput::err(reason.clone())
+                    Some(reason.clone())
                 } else {
-                    let (_, o, _) = self.run_single_tool(child_tc, &ctx).await;
-                    o
+                    None
                 };
+                let mut out = match blocked {
+                    Some(message) => ToolOutput::err(message),
+                    None => match self
+                        .gate_tool_call(&child_sid, child_tc, is_ro, cancel, cmd_rx)
+                        .await
+                    {
+                        Err(message) => ToolOutput::err(message),
+                        Ok(()) => {
+                            let (_, o, _) = self.run_single_tool(child_tc, &ctx).await;
+                            o
+                        }
+                    },
+                };
+                for hook in &self.hooks {
+                    hook.post_tool_use(&child_tc.name, &child_tc.arguments, &mut out);
+                }
                 let rendered = render_tool_result_content(out.ok, &out.content);
                 if let Some(nudge) =
                     child_anomaly.record(&child_tc.name, &child_tc.arguments, &rendered)
@@ -2390,7 +2436,6 @@ impl AgentEngine {
         let decision = loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    self.pending_approvals.lock().remove(&req_id);
                     break ApprovalDecision::Reject;
                 }
                 res = &mut rx => {
@@ -2399,23 +2444,29 @@ impl AgentEngine {
                 maybe_cmd = cmd_rx.recv() => {
                     match maybe_cmd {
                         Some(UiCommand::ResolveApproval { request_id, decision }) if request_id == req_id => {
-                            self.pending_approvals.lock().remove(&req_id);
-                            let _ = self.ui_tx.send(AgentUpdate::ApprovalCleared { request_id });
                             break decision;
                         }
-                        Some(UiCommand::StopTurn) | Some(UiCommand::Shutdown) | None => {
-                            cancel.cancel();
-                            self.pending_approvals.lock().remove(&req_id);
+                        Some(UiCommand::StopTurn) => {
+                            // Same semantics as an idle StopTurn: the goal loop dies and the
+                            // queue is dropped, otherwise the next round would start right
+                            // after the rejected approval.
+                            self.handle_non_blocking_control(UiCommand::StopTurn);
                             break ApprovalDecision::Reject;
                         }
                         Some(other) => {
                             self.handle_non_blocking_control(other);
                         }
+                        None => self.request_shutdown(),
                     }
                 }
             }
         };
 
+        // Whatever way the wait ended, the card must not linger in the UI.
+        self.pending_approvals.lock().remove(&req_id);
+        let _ = self.ui_tx.send(AgentUpdate::ApprovalCleared {
+            request_id: req_id.clone(),
+        });
         self.append_and_emit(
             sid,
             SurfaceOp::MetadataOnly,
@@ -2447,15 +2498,37 @@ impl AgentEngine {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 maybe_cmd = cmd_rx.recv() => {
-                    match maybe_cmd {
-                        Some(UiCommand::Shutdown) | None => {
-                            self.cancel_active_turn();
-                            break;
-                        }
-                        Some(cmd) => {
-                            self.handle_non_blocking_control(cmd);
-                        }
-                    }
+                    // A closed channel means the UI is gone.
+                    let Some(cmd) = maybe_cmd else {
+                        self.request_shutdown();
+                        break;
+                    };
+                    self.handle_non_blocking_control(cmd);
+                }
+            }
+        }
+    }
+
+    /// Drives one LLM stream to completion, answering the commands that arrive meanwhile.
+    async fn stream_with_commands<F, T>(
+        &mut self,
+        stream_fut: F,
+        cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
+    ) -> T
+    where
+        F: Future<Output = T>,
+    {
+        tokio::pin!(stream_fut);
+        loop {
+            tokio::select! {
+                res = &mut stream_fut => return res,
+                maybe_cmd = cmd_rx.recv() => {
+                    // A closed channel means the UI is gone.
+                    let Some(cmd) = maybe_cmd else {
+                        self.request_shutdown();
+                        continue;
+                    };
+                    self.handle_non_blocking_control(cmd);
                 }
             }
         }
@@ -2485,12 +2558,7 @@ impl AgentEngine {
                 self.goal_state = None;
                 self.cancel_active_turn();
             }
-            UiCommand::SetApprovalMode(m) => {
-                self.config.approval_mode = m;
-            }
-            UiCommand::SetReasoningEffort(e) => {
-                self.config.llama.reasoning_effort = e;
-            }
+            UiCommand::Shutdown => self.request_shutdown(),
             UiCommand::ResolveApproval {
                 request_id,
                 decision,
@@ -2500,7 +2568,223 @@ impl AgentEngine {
                 }
                 let _ = self.ui_tx.send(AgentUpdate::ApprovalCleared { request_id });
             }
-            _ => {}
+            // None of these depend on the running turn's session or surface: apply them at once.
+            UiCommand::SetApprovalMode(mode) => {
+                self.config.approval_mode = mode;
+                self.persist_config();
+                let _ = self
+                    .ui_tx
+                    .send(AgentUpdate::ConfigSynced(self.config.clone()));
+            }
+            UiCommand::SetReasoningEffort(effort) => {
+                self.config.llama.reasoning_effort = effort;
+                self.persist_config();
+                let _ = self
+                    .ui_tx
+                    .send(AgentUpdate::ConfigSynced(self.config.clone()));
+            }
+            UiCommand::SetAutoCompactEnabled(enabled) => {
+                self.set_auto_compact_enabled(enabled);
+            }
+            UiCommand::UpdateConfig(new_cfg) => self.apply_config(*new_cfg),
+            UiCommand::SaveMemory { content } => self.save_memory(content),
+            UiCommand::KillBackgroundJob { job_id } => self.kill_background_job(&job_id),
+            UiCommand::TrustProject {
+                workspace,
+                fingerprint,
+            } => self.trust_project(workspace, fingerprint),
+            UiCommand::LlamaStart => self.start_llama_in_background(),
+            UiCommand::MicrocompactNow => self.microcompact_now(),
+            UiCommand::DeleteSession { session_id } => {
+                // Another session can go right away; the running turn's own session cannot.
+                if session_id == self.current_session_id() {
+                    self.interrupt_for(UiCommand::DeleteSession { session_id });
+                } else {
+                    let _ = self.store.delete_session(&session_id);
+                    self.emit_sessions_list();
+                }
+            }
+            // Everything else needs the idle engine (session switch, rewind, new turn…).
+            cmd => self.interrupt_for(cmd),
+        }
+    }
+
+    /// Stops everything as soon as the active turn has unwound (see [`Self::run`]).
+    fn request_shutdown(&mut self) {
+        self.shutdown_requested = true;
+        self.cancel_active_turn();
+    }
+
+    /// Interrupts the active turn so that `cmd` runs right after it unwinds, instead of being
+    /// silently dropped as it used to be.
+    fn interrupt_for(&mut self, cmd: UiCommand) {
+        self.pending_after_turn.push_back(cmd);
+        self.cancel_active_turn();
+    }
+
+    /// Persists the global config and says so when that is not possible, instead of dropping
+    /// the change silently.
+    fn persist_config(&mut self) {
+        let mut global = self.config.clone();
+        // Values coming from the workspace's trusted override are project-scoped: they must
+        // neither reach the global file nor follow the user into another workspace.
+        if let Some(ov) = &self.project_override {
+            ov.unapply(&mut global, &self.global_config);
+        }
+        match global.save_global() {
+            Ok(()) => self.global_config = global,
+            Err(e) => {
+                let _ = self.ui_tx.send(AgentUpdate::Toast {
+                    message: format!("Impossible d'enregistrer la configuration : {e}"),
+                    is_error: true,
+                });
+            }
+        }
+    }
+
+    fn set_auto_compact_enabled(&mut self, enabled: bool) {
+        self.config.context.auto_compact_enabled = enabled;
+        self.persist_config();
+        self.recompute_context_breakdown();
+        let _ = self
+            .ui_tx
+            .send(AgentUpdate::ConfigSynced(self.config.clone()));
+        let _ = self
+            .ui_tx
+            .send(AgentUpdate::Metrics(self.last_metrics.clone()));
+    }
+
+    fn apply_config(&mut self, new_cfg: AppConfig) {
+        self.config = new_cfg;
+        self.config.sanitize();
+        self.persist_config();
+        self.last_metrics.context_max_tokens = self.config.llama.ctx_size as usize;
+        self.recompute_context_breakdown();
+        let _ = self
+            .ui_tx
+            .send(AgentUpdate::ConfigSynced(self.config.clone()));
+        let _ = self
+            .ui_tx
+            .send(AgentUpdate::Metrics(self.last_metrics.clone()));
+        let _ = self.ui_tx.send(AgentUpdate::Toast {
+            message: "Configuration sauvegardée.".to_owned(),
+            is_error: false,
+        });
+    }
+
+    fn kill_background_job(&self, job_id: &str) {
+        self.bg_jobs.kill(job_id);
+        let _ = self
+            .ui_tx
+            .send(AgentUpdate::BackgroundJobs(self.bg_jobs.list()));
+    }
+
+    fn save_memory(&self, content: String) {
+        let store = MemoryStore::new(&self.workspace);
+        match store.save_memory_md(&content) {
+            Ok(()) => {
+                let _ = self.ui_tx.send(AgentUpdate::MemoryLoaded(content));
+                let _ = self.ui_tx.send(AgentUpdate::Toast {
+                    message: "MEMORY.md sauvegardé.".to_owned(),
+                    is_error: false,
+                });
+            }
+            Err(e) => {
+                let _ = self.ui_tx.send(AgentUpdate::Toast {
+                    message: format!("Erreur sauvegarde MEMORY.md: {e}"),
+                    is_error: true,
+                });
+            }
+        }
+    }
+
+    fn microcompact_now(&mut self) {
+        self.microcompacted = true;
+        self.recompute_context_breakdown();
+        let _ = self
+            .ui_tx
+            .send(AgentUpdate::Metrics(self.last_metrics.clone()));
+        let _ = self.ui_tx.send(AgentUpdate::Toast {
+            message: "Microcompact appliqué (anciens résultats d'outils masqués dans le prompt)."
+                .to_owned(),
+            is_error: false,
+        });
+    }
+
+    /// Records the user's trust for a project config and activates its overrides and hooks.
+    fn trust_project(&mut self, workspace: PathBuf, fingerprint: String) {
+        self.config
+            .trusted_project_hashes
+            .insert(fingerprint.clone());
+        self.global_config
+            .trusted_project_hashes
+            .insert(fingerprint);
+        match self.config.trusted_project_override(&workspace) {
+            Ok(Some(ov)) => {
+                ov.apply(&mut self.config);
+                self.project_override = Some(ov);
+                self.hooks = build_hooks(&self.workspace, &self.config.external_hooks);
+                let _ = self
+                    .ui_tx
+                    .send(AgentUpdate::ConfigSynced(self.config.clone()));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = self.ui_tx.send(AgentUpdate::Toast {
+                    message: format!("Configuration projet ignorée : {e}"),
+                    is_error: true,
+                });
+            }
+        }
+        self.persist_config();
+    }
+
+    /// Rebinds the effective config to `workspace`: the previous workspace's project-scoped
+    /// values are dropped (everything else, CLI flags included, is kept) and the new
+    /// workspace's trusted overrides and hooks are applied.
+    fn rebind_workspace_config(&mut self, workspace: &Path) {
+        if let Some(previous) = &self.project_override {
+            previous.unapply(&mut self.config, &self.global_config);
+        }
+        self.config.external_hooks.clear();
+        self.project_override = None;
+        match self.config.trusted_project_override(workspace) {
+            Ok(Some(ov)) => {
+                ov.apply(&mut self.config);
+                self.project_override = Some(ov);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = self.ui_tx.send(AgentUpdate::Toast {
+                    message: format!("Configuration projet ignorée : {e}"),
+                    is_error: true,
+                });
+            }
+        }
+        self.hooks = build_hooks(workspace, &self.config.external_hooks);
+    }
+
+    fn emit_sessions_list(&self) {
+        if let Ok(sessions) = self.store.list_sessions(&self.workspace) {
+            let _ = self.ui_tx.send(AgentUpdate::SessionsList(sessions));
+        }
+    }
+
+    /// Closes dangling tool calls from an interrupted turn, surfacing failures instead of
+    /// silently leaving an invalid surface that llama-server would reject later.
+    fn recover_dangling(&self, session_id: &str) {
+        match self.store.recover_dangling_tool_calls(session_id) {
+            Ok(n) if n > 0 => {
+                warn!("Recovered {n} dangling tool call(s) in session {session_id}");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!("Failed to recover dangling tool calls in {session_id}: {e}");
+                let _ = self.ui_tx.send(AgentUpdate::Toast {
+                    message: format!("Récupération d'appels d'outil interrompus impossible : {e}"),
+                    is_error: true,
+                });
+            }
         }
     }
 
@@ -2661,73 +2945,177 @@ pub async fn run_headless_prompt(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
-    async fn spawn_mock_llama(responses: Vec<String>) -> u16 {
+    /// One scripted answer of the mock llama-server to a chat completion.
+    #[derive(Clone)]
+    enum MockReply {
+        /// A complete SSE body; the connection is closed once it has been sent.
+        Sse(String),
+        /// A single SSE chunk, after which the connection stays open until the client drops it.
+        Hang(String),
+        /// A plain HTTP error response.
+        Error(u16, &'static str, String),
+    }
+
+    /// Reads one HTTP request (head plus its `Content-Length` body) and returns its request line.
+    async fn read_http_request(sock: &mut TcpStream) -> Option<String> {
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut content_len = 0usize;
+        let mut header_end = None;
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if header_end.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let hdrs = String::from_utf8_lossy(&raw[..pos + 4]);
+                for line in hdrs.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(hend) = header_end
+                && raw.len() >= hend + content_len
+            {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&raw)
+            .lines()
+            .next()
+            .map(ToOwned::to_owned)
+    }
+
+    async fn write_http_response(
+        sock: &mut TcpStream,
+        status: u16,
+        reason: &str,
+        content_type: Option<&str>,
+        body: &str,
+    ) {
+        let content_type = content_type
+            .map(|ct| format!("Content-Type: {ct}\r\n"))
+            .unwrap_or_default();
+        let resp = format!(
+            "HTTP/1.1 {status} {reason}\r\n{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    }
+
+    /// Serves `/health`, `/props` and the scripted chat completions on a random local port.
+    /// Past the end of the script the last answer repeats.
+    async fn spawn_mock_llama_scripted(responses: Vec<MockReply>) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let mut idx = 0usize;
             while let Ok((mut sock, _)) = listener.accept().await {
-                let mut raw = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let mut content_len = 0usize;
-                let mut header_end = None;
-                loop {
-                    let n = sock.read(&mut tmp).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&tmp[..n]);
-                    if header_end.is_none()
-                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                    {
-                        header_end = Some(pos + 4);
-                        let hdrs = String::from_utf8_lossy(&raw[..pos + 4]);
-                        for line in hdrs.lines() {
-                            if let Some((k, v)) = line.split_once(':')
-                                && k.trim().eq_ignore_ascii_case("content-length")
+                let Some(first_line) = read_http_request(&mut sock).await else {
+                    continue;
+                };
+                if first_line.starts_with("GET /health") {
+                    write_http_response(&mut sock, 200, "OK", None, "ok").await;
+                } else if first_line.starts_with("GET /props") {
+                    write_http_response(
+                        &mut sock,
+                        200,
+                        "OK",
+                        Some("application/json"),
+                        "{\"model_alias\":\"Qwen4-Mock\",\"default_generation_settings\":{\"n_ctx\":32768},\"chat_template\":\"enable_thinking\"}",
+                    )
+                    .await;
+                } else if first_line.starts_with("POST /v1/chat/completions") {
+                    let reply = responses.get(idx).or_else(|| responses.last()).cloned();
+                    idx += 1;
+                    let Some(reply) = reply else {
+                        continue;
+                    };
+                    match reply {
+                        MockReply::Sse(body) => {
+                            write_http_response(
+                                &mut sock,
+                                200,
+                                "OK",
+                                Some("text/event-stream"),
+                                &body,
+                            )
+                            .await;
+                        }
+                        MockReply::Error(status, reason, body) => {
+                            write_http_response(&mut sock, status, reason, None, &body).await;
+                        }
+                        MockReply::Hang(chunk) => {
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            let frame = format!("{:X}\r\n{chunk}\r\n", chunk.len());
+                            if sock.write_all(head.as_bytes()).await.is_ok()
+                                && sock.write_all(frame.as_bytes()).await.is_ok()
                             {
-                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                // Hold the stream open until the client gives up on it.
+                                let mut scratch = [0u8; 64];
+                                let _ = sock.read(&mut scratch).await;
                             }
                         }
                     }
-                    if let Some(hend) = header_end
-                        && raw.len() >= hend + content_len
-                    {
-                        break;
-                    }
-                }
-                let req = String::from_utf8_lossy(&raw);
-                let first_line = req.lines().next().unwrap_or("");
-                if first_line.starts_with("GET /health") {
-                    let resp =
-                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                } else if first_line.starts_with("GET /props") {
-                    let body = "{\"model_alias\":\"Qwen4-Mock\",\"default_generation_settings\":{\"n_ctx\":32768},\"chat_template\":\"enable_thinking\"}";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                } else if first_line.starts_with("POST /v1/chat/completions") {
-                    let body = responses
-                        .get(idx)
-                        .cloned()
-                        .unwrap_or_else(|| responses.last().cloned().unwrap_or_default());
-                    idx += 1;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
                 }
             }
         });
         port
+    }
+
+    /// Mock server answering each chat completion with a complete SSE body.
+    async fn spawn_mock_llama(responses: Vec<String>) -> u16 {
+        spawn_mock_llama_scripted(responses.into_iter().map(MockReply::Sse).collect()).await
+    }
+
+    fn test_config(port: u16) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.llama.port = port;
+        cfg.llama.auto_start = false;
+        cfg.approval_mode = ApprovalMode::Yolo;
+        cfg
+    }
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let ws = std::env::temp_dir().join(format!("rh_{tag}_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).expect("create workspace");
+        ws
+    }
+
+    /// Drains `rx` until an update matching `pred` arrives, failing the test after 20 s.
+    async fn wait_for_update(
+        rx: &mut mpsc::UnboundedReceiver<AgentUpdate>,
+        mut pred: impl FnMut(&AgentUpdate) -> bool,
+    ) -> AgentUpdate {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let upd = rx.recv().await.expect("update channel closed");
+                if pred(&upd) {
+                    return upd;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for an agent update")
+    }
+
+    fn user_messages(events: &[harness_protocol::SessionEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[tokio::test]
@@ -2933,79 +3321,17 @@ mod tests {
         let ws = std::env::temp_dir().join(format!("rh_ovf_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let mut post_count = 0usize;
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let mut raw = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let mut content_len = 0usize;
-                let mut header_end = None;
-                loop {
-                    let n = sock.read(&mut tmp).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&tmp[..n]);
-                    if header_end.is_none()
-                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                    {
-                        header_end = Some(pos + 4);
-                        let hdrs = String::from_utf8_lossy(&raw[..pos + 4]);
-                        for line in hdrs.lines() {
-                            if let Some((k, v)) = line.split_once(':')
-                                && k.trim().eq_ignore_ascii_case("content-length")
-                            {
-                                content_len = v.trim().parse::<usize>().unwrap_or(0);
-                            }
-                        }
-                    }
-                    if let Some(hend) = header_end
-                        && raw.len() >= hend + content_len
-                    {
-                        break;
-                    }
-                }
-                let req = String::from_utf8_lossy(&raw);
-                let first_line = req.lines().next().unwrap_or("");
-                if first_line.starts_with("GET /health") {
-                    let _ = sock
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .await;
-                } else if first_line.starts_with("GET /props") {
-                    let body = "{\"model_alias\":\"Qwen4-Mock\",\"default_generation_settings\":{\"n_ctx\":32768},\"chat_template\":\"enable_thinking\"}";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                } else if first_line.starts_with("POST /v1/chat/completions") {
-                    post_count += 1;
-                    if post_count <= 2 {
-                        // Fail both the initial call AND the LLM summarizer call to verify deterministic fallback!
-                        let body = "{\"error\":{\"message\":\"request exceeds the available context size\"}}";
-                        let resp = format!(
-                            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    } else {
-                        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered after deterministic compaction.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    }
-                }
-            }
-        });
+        let overflow = "{\"error\":{\"message\":\"request exceeds the available context size\"}}";
+        let port = spawn_mock_llama_scripted(vec![
+            // Fail both the initial call AND the LLM summarizer call to verify deterministic fallback!
+            MockReply::Error(400, "Bad Request", overflow.to_owned()),
+            MockReply::Error(400, "Bad Request", overflow.to_owned()),
+            MockReply::Sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered after deterministic compaction.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    .to_owned(),
+            ),
+        ])
+        .await;
 
         let mut cfg = AppConfig::default();
         cfg.llama.port = port;
@@ -3049,6 +3375,321 @@ mod tests {
         )));
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Hook refusing every `write_file`, as a project policy would.
+    struct DenyWrites;
+
+    impl AgentHook for DenyWrites {
+        fn pre_tool_use(&self, tool_name: &str, _args: &Value) -> HookDecision {
+            if tool_name == "write_file" {
+                HookDecision::Deny("writes are frozen".to_owned())
+            } else {
+                HookDecision::Allow
+            }
+        }
+    }
+
+    const DELEGATE_WRITE: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"d1\",\"function\":{\"name\":\"delegate_task\",\"arguments\":\"{\\\"title\\\":\\\"write\\\",\\\"instructions\\\":\\\"create child.txt\\\",\\\"read_only\\\":false}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    const CHILD_WRITES: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"child.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    const CHILD_DONE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"child done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+    /// Runs one orchestrator turn that delegates a `write_file` to a subagent and returns
+    /// every `AgentUpdate` the engine emitted meanwhile.
+    async fn run_delegation(ws: &Path, hooks: Vec<Box<dyn AgentHook>>) -> Vec<AgentUpdate> {
+        let port = spawn_mock_llama(vec![
+            DELEGATE_WRITE.to_owned(),
+            CHILD_WRITES.to_owned(),
+            CHILD_DONE.to_owned(),
+            CHILD_DONE.to_owned(),
+        ])
+        .await;
+        let mut cfg = test_config(port);
+        cfg.approval_mode = ApprovalMode::Safe;
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut engine = AgentEngine::new(ws.to_path_buf(), cfg, ui_tx).unwrap();
+        engine.hooks.extend(hooks);
+        engine
+            .run_single_turn("delegate the write", &mut cmd_rx)
+            .await
+            .unwrap();
+        let mut updates = Vec::new();
+        while let Ok(upd) = ui_rx.try_recv() {
+            updates.push(upd);
+        }
+        updates
+    }
+
+    fn child_session_results(store: &EventStore, ws: &Path) -> Vec<ToolResultRecord> {
+        let sessions = store.list_sessions(ws).unwrap();
+        let child = sessions
+            .iter()
+            .find(|s| s.title == "[Tâche] write")
+            .expect("child session");
+        store
+            .load_events(&child.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                EventPayload::ToolResult(tr) => Some(tr),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn read_only_delegation_runs_a_child_session() {
+        // `delegate_task` with `read_only: true` must still reach the orchestrator: routing it
+        // through the parallel phase-1 batch used to execute the registry stub instead.
+        let ws = temp_workspace("delegate_readonly");
+        let port = spawn_mock_llama(vec![
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"d1\",\"function\":{\"name\":\"delegate_task\",\"arguments\":\"{\\\"title\\\":\\\"write\\\",\\\"instructions\\\":\\\"create child.txt\\\",\\\"read_only\\\":true}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".to_owned(),
+            CHILD_WRITES.to_owned(),
+            CHILD_DONE.to_owned(),
+            CHILD_DONE.to_owned(),
+        ])
+        .await;
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut engine = AgentEngine::new(ws.clone(), test_config(port), ui_tx).unwrap();
+        let called = engine
+            .run_single_turn("delegate the audit", &mut cmd_rx)
+            .await
+            .unwrap();
+
+        assert!(called);
+        let sessions = engine.store().list_sessions(&ws).unwrap();
+        assert!(
+            sessions.iter().any(|s| s.title == "[Tâche] write"),
+            "read-only delegation must open a child session"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_a_stream_stops_the_turn_and_the_engine() {
+        let ws = temp_workspace("shutdown");
+        let port = spawn_mock_llama_scripted(vec![MockReply::Hang(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n".to_owned(),
+        )])
+        .await;
+
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let mut engine = AgentEngine::new(ws.clone(), test_config(port), ui_tx).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let run_task = tokio::spawn(async move { engine.run(cmd_rx).await });
+
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                text: "hello".to_owned(),
+            })
+            .unwrap();
+        wait_for_update(&mut ui_rx, |u| {
+            matches!(u, AgentUpdate::Stream(StreamDelta::Reasoning(_)))
+        })
+        .await;
+
+        // Closing the app while the model generates: the turn must unwind and the engine stop.
+        cmd_tx.send(UiCommand::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), run_task)
+            .await
+            .expect("engine must shut down promptly")
+            .expect("engine task");
+        drop(cmd_tx);
+
+        // The interrupted session keeps a valid surface.
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let sid = store.list_sessions(&ws).unwrap()[0].id.clone();
+        assert_eq!(
+            user_messages(&store.load_events(&sid).unwrap()),
+            vec![
+                "hello".to_owned(),
+                "[Request interrupted by user]".to_owned()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn command_sent_during_a_turn_runs_once_the_turn_unwinds() {
+        let ws = temp_workspace("interrupt");
+        let port = spawn_mock_llama_scripted(vec![MockReply::Hang(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"working\"}}]}\n\n".to_owned(),
+        )])
+        .await;
+
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let mut engine = AgentEngine::new(ws.clone(), test_config(port), ui_tx).unwrap();
+        let other = engine.store().create_session(&ws, "Other", None).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let run_task = tokio::spawn(async move { engine.run(cmd_rx).await });
+
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                text: "long work".to_owned(),
+            })
+            .unwrap();
+        wait_for_update(&mut ui_rx, |u| {
+            matches!(u, AgentUpdate::Stream(StreamDelta::Content(_)))
+        })
+        .await;
+
+        // Switching sessions used to be silently dropped while a turn was running.
+        cmd_tx
+            .send(UiCommand::SwitchSession {
+                session_id: other.id.clone(),
+            })
+            .unwrap();
+        wait_for_update(
+            &mut ui_rx,
+            |u| matches!(u, AgentUpdate::SessionLoaded { session, .. } if session.id == other.id),
+        )
+        .await;
+
+        // The engine is idle again and keeps serving commands.
+        cmd_tx.send(UiCommand::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), run_task)
+            .await
+            .expect("engine must shut down promptly")
+            .expect("engine task");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn subagent_asks_for_approval_before_a_mutating_tool() {
+        let ws = temp_workspace("subagent_approval");
+        let port = spawn_mock_llama(vec![
+            DELEGATE_WRITE.to_owned(),
+            CHILD_WRITES.to_owned(),
+            CHILD_DONE.to_owned(),
+            CHILD_DONE.to_owned(),
+        ])
+        .await;
+
+        let mut cfg = test_config(port);
+        cfg.approval_mode = ApprovalMode::Safe;
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut engine = AgentEngine::new(ws.clone(), cfg, ui_tx).unwrap();
+
+        // Answer the subagent's request from the "UI" side while the turn is running.
+        let answer_tx = cmd_tx.clone();
+        let responder = tokio::spawn(async move {
+            let req = wait_for_update(&mut ui_rx, |u| {
+                matches!(u, AgentUpdate::ApprovalRequired(_))
+            })
+            .await;
+            let AgentUpdate::ApprovalRequired(req) = req else {
+                unreachable!()
+            };
+            answer_tx
+                .send(UiCommand::ResolveApproval {
+                    request_id: req.id.clone(),
+                    decision: ApprovalDecision::Reject,
+                })
+                .unwrap();
+            req
+        });
+
+        assert!(
+            engine
+                .run_single_turn("delegate the write", &mut cmd_rx)
+                .await
+                .unwrap()
+        );
+        let req = responder.await.unwrap();
+        assert_eq!(req.tool_name, "write_file");
+        assert!(
+            !ws.join("child.txt").exists(),
+            "a rejected subagent write must not touch the disk"
+        );
+        let results = child_session_results(engine.store(), &ws);
+        assert!(
+            results
+                .iter()
+                .any(|tr| !tr.ok && tr.content.contains("User rejected"))
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn subagent_respects_pre_tool_use_hooks() {
+        let ws = temp_workspace("subagent_hooks");
+        let updates = run_delegation(&ws, vec![Box::new(DenyWrites)]).await;
+
+        // The project hook speaks first: no approval is asked for a call it already refused.
+        assert!(
+            !updates
+                .iter()
+                .any(|u| matches!(u, AgentUpdate::ApprovalRequired(_)))
+        );
+        assert!(!ws.join("child.txt").exists());
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let results = child_session_results(&store, &ws);
+        assert!(
+            results
+                .iter()
+                .any(|tr| !tr.ok && tr.content.contains("Hook denied"))
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn project_override_does_not_follow_into_another_workspace() {
+        let ws_a = temp_workspace("override_a");
+        let ws_b = temp_workspace("override_b");
+        let ws_c = temp_workspace("override_c");
+        for (ws, mode) in [(&ws_a, "yolo"), (&ws_c, "plan")] {
+            std::fs::create_dir_all(ws.join(".rust-harness")).unwrap();
+            std::fs::write(
+                ws.join(".rust-harness").join("config.toml"),
+                format!("approval_mode = \"{mode}\"\n"),
+            )
+            .unwrap();
+        }
+
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let mut global = AppConfig::default();
+        global.trusted_project_hashes.insert(
+            AppConfig::project_override_fingerprint(&ws_a)
+                .unwrap()
+                .unwrap(),
+        );
+        let effective = global.with_trusted_project_override(&ws_a).unwrap();
+        assert_eq!(effective.approval_mode, ApprovalMode::Yolo);
+
+        let mut engine = AgentEngine::new(ws_a.clone(), effective, ui_tx).unwrap();
+        engine.global_config = global; // what the global config file holds
+
+        // A workspace without an override runs with the user's own values again…
+        engine.rebind_workspace_config(&ws_b);
+        assert_eq!(engine.config.approval_mode, ApprovalMode::Safe);
+        assert!(engine.project_override.is_none());
+
+        // …an untrusted override stays inert…
+        engine.rebind_workspace_config(&ws_c);
+        assert_eq!(engine.config.approval_mode, ApprovalMode::Safe);
+
+        // …and a trusted one applies.
+        engine.config.trusted_project_hashes.insert(
+            AppConfig::project_override_fingerprint(&ws_c)
+                .unwrap()
+                .unwrap(),
+        );
+        engine.rebind_workspace_config(&ws_c);
+        assert_eq!(engine.config.approval_mode, ApprovalMode::Plan);
+        assert!(engine.project_override.is_some());
+
+        for ws in [ws_a, ws_b, ws_c] {
+            let _ = std::fs::remove_dir_all(ws);
+        }
     }
 
     #[test]

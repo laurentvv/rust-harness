@@ -136,12 +136,22 @@ fn capture_png(
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
     };
 
     const PW_RENDERFULLCONTENT: u32 = 2;
+
+    // In `--headless` nothing makes this process DPI-aware: on a scaled display every
+    // `GetSystemMetrics`/`GetWindowRect` value comes back virtualized and the capture lands
+    // blurry or cropped. Declaring per-monitor-v2 awareness is process-wide and idempotent.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
 
     struct FoundWindow {
         hwnd: HWND,

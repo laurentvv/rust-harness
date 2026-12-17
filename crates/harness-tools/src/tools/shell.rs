@@ -1,3 +1,4 @@
+use crate::powershell::{secret_env_keys, wrap_shell_command};
 use crate::tools::{BoxFuture, Tool, ToolContext, ToolOutput, shell_args_are_readonly};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -15,6 +16,9 @@ use uuid::Uuid;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const BG_TAIL_LIMIT: usize = 8_000;
+/// Finished background jobs kept in the inspector; older ones are pruned so the map cannot
+/// grow without bound over a long session.
+const MAX_FINISHED_JOBS: usize = 100;
 
 struct JobEntry {
     info: BackgroundJobInfo,
@@ -92,60 +96,9 @@ impl BackgroundJobManager {
         let stderr = child.stderr.take();
 
         tokio::spawn(async move {
-            let append_line =
-                |jobs: &Arc<Mutex<HashMap<String, JobEntry>>>, id: &str, line: String| {
-                    let mut guard = jobs.lock();
-                    if let Some(e) = guard.get_mut(id) {
-                        e.info.tail_output.push_str(&line);
-                        e.info.tail_output.push('\n');
-                        if e.info.tail_output.len() > BG_TAIL_LIMIT {
-                            let drop_at = e.info.tail_output.len() - BG_TAIL_LIMIT;
-                            let safe = ceil_char_boundary(&e.info.tail_output, drop_at);
-                            e.info.tail_output.drain(..safe);
-                        }
-                    }
-                };
-
-            let out_task = stdout.map(|out| {
-                let j = Arc::clone(&jobs_ref);
-                let i = id_clone.clone();
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(out);
-                    let mut buf = Vec::new();
-                    loop {
-                        buf.clear();
-                        match reader.read_until(b'\n', &mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                let line = String::from_utf8_lossy(&buf)
-                                    .trim_end_matches(['\r', '\n'])
-                                    .to_owned();
-                                append_line(&j, &i, line);
-                            }
-                        }
-                    }
-                })
-            });
-            let err_task = stderr.map(|err| {
-                let j = Arc::clone(&jobs_ref);
-                let i = id_clone.clone();
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(err);
-                    let mut buf = Vec::new();
-                    loop {
-                        buf.clear();
-                        match reader.read_until(b'\n', &mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                let line = String::from_utf8_lossy(&buf)
-                                    .trim_end_matches(['\r', '\n'])
-                                    .to_owned();
-                                append_line(&j, &i, format!("[stderr] {line}"));
-                            }
-                        }
-                    }
-                })
-            });
+            let out_task = stdout.map(|out| spawn_tail_reader(out, &jobs_ref, &id_clone, ""));
+            let err_task =
+                stderr.map(|err| spawn_tail_reader(err, &jobs_ref, &id_clone, "[stderr] "));
 
             let exit_code = tokio::select! {
                 _ = &mut cancel_rx => {
@@ -165,17 +118,83 @@ impl BackgroundJobManager {
                 let _ = h.await;
             }
 
-            let mut guard = jobs_ref.lock();
-            if let Some(e) = guard.get_mut(&id_clone) {
-                e.info.running = false;
-                e.info.exit_code = exit_code;
-                e.cancel_tx = None;
-                e._job = None;
+            {
+                let mut guard = jobs_ref.lock();
+                if let Some(e) = guard.get_mut(&id_clone) {
+                    e.info.running = false;
+                    e.info.exit_code = exit_code;
+                    e.cancel_tx = None;
+                    e._job = None;
+                }
             }
+            Self::prune_finished(&jobs_ref);
         });
 
         Ok(id)
     }
+
+    /// Drops the oldest finished jobs past `MAX_FINISHED_JOBS` (running jobs are never touched).
+    fn prune_finished(jobs: &Arc<Mutex<HashMap<String, JobEntry>>>) {
+        let mut guard = jobs.lock();
+        let finished_count = guard.values().filter(|e| !e.info.running).count();
+        let excess = finished_count.saturating_sub(MAX_FINISHED_JOBS);
+        if excess == 0 {
+            return;
+        }
+        let mut finished: Vec<(DateTime<Utc>, String)> = guard
+            .values()
+            .filter(|e| !e.info.running)
+            .map(|e| (e.info.started_at, e.info.id.clone()))
+            .collect();
+        finished.sort();
+        for (_, id) in finished.into_iter().take(excess) {
+            guard.remove(&id);
+        }
+    }
+}
+
+/// Appends one output line to a job's rolling tail, keeping only the last `BG_TAIL_LIMIT` bytes.
+fn append_tail_line(jobs: &Mutex<HashMap<String, JobEntry>>, id: &str, line: String) {
+    let mut guard = jobs.lock();
+    if let Some(e) = guard.get_mut(id) {
+        e.info.tail_output.push_str(&line);
+        e.info.tail_output.push('\n');
+        if e.info.tail_output.len() > BG_TAIL_LIMIT {
+            let drop_at = e.info.tail_output.len() - BG_TAIL_LIMIT;
+            let safe = ceil_char_boundary(&e.info.tail_output, drop_at);
+            e.info.tail_output.drain(..safe);
+        }
+    }
+}
+
+/// Streams one pipe of a background job into its rolling tail, line by line.
+fn spawn_tail_reader<R>(
+    pipe: R,
+    jobs: &Arc<Mutex<HashMap<String, JobEntry>>>,
+    id: &str,
+    prefix: &'static str,
+) -> tokio::task::JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let jobs = Arc::clone(jobs);
+    let id = id.to_owned();
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(pipe);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_owned();
+                    append_tail_line(&jobs, &id, format!("{prefix}{line}"));
+                }
+            }
+        }
+    })
 }
 
 pub struct ShellTool;
@@ -297,32 +316,20 @@ impl Tool for ShellTool {
 
 /// Builds a PowerShell command with scrubbed secret environment variables (from `deepseek-harness`).
 fn build_powershell_command(command: &str, workspace: &std::path::Path) -> Command {
-    let wrapped = format!("$ErrorActionPreference = 'Continue'; {command}");
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped])
-        .current_dir(workspace)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &wrap_shell_command(command),
+    ])
+    .current_dir(workspace)
+    .stdin(Stdio::null())
+    .kill_on_drop(true);
 
     // Scrub secret-like environment variables before spawning child shells.
-    for (key, _) in std::env::vars() {
-        let upper = key.to_ascii_uppercase();
-        if upper.contains("KEY")
-            || upper.contains("SECRET")
-            || upper.contains("TOKEN")
-            || upper.contains("PASSWORD")
-            || upper.contains("PASSWD")
-            || upper.contains("CREDENTIAL")
-            || upper.contains("AUTH")
-            || upper.contains("PRIVATE")
-            || upper.contains("BEARER")
-            || upper.contains("COOKIE")
-            || upper.contains("DATABASE_URL")
-            || upper.contains("CONNECTION_STRING")
-            || upper.contains("DSN")
-        {
-            cmd.env_remove(&key);
-        }
+    for key in secret_env_keys() {
+        cmd.env_remove(key);
     }
 
     #[cfg(windows)]

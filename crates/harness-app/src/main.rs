@@ -58,7 +58,7 @@ impl eframe::App for RustHarnessApp {
             self.state.pick_workspace_folder_async();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F6)) {
-            self.state.send_cmd(UiCommand::TogglePause);
+            self.state.toggle_pause_debounced();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.state.show_command_palette {

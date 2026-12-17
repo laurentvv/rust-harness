@@ -40,6 +40,9 @@ pub struct SyntaxHighlighter {
     pub syntax_set: SyntaxSet,
     pub theme: syntect::highlighting::Theme,
     cache: Mutex<HashMap<HighlightCacheKey, egui::text::LayoutJob>>,
+    /// Previous generation kept as a read-through fallback: `clear()` on a full cache made a
+    /// >4 096-line diff re-highlight hundreds of lines per frame, every frame.
+    cache_old: Mutex<HashMap<HighlightCacheKey, egui::text::LayoutJob>>,
 }
 
 impl Default for SyntaxHighlighter {
@@ -55,6 +58,7 @@ impl Default for SyntaxHighlighter {
             syntax_set,
             theme,
             cache: Mutex::new(HashMap::new()),
+            cache_old: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -70,6 +74,11 @@ impl SyntaxHighlighter {
     ) -> egui::text::LayoutJob {
         let key = (line.to_owned(), ext.to_owned(), bg_tint);
         if let Ok(guard) = self.cache.lock()
+            && let Some(cached) = guard.get(&key)
+        {
+            return cached.clone();
+        }
+        if let Ok(guard) = self.cache_old.lock()
             && let Some(cached) = guard.get(&key)
         {
             return cached.clone();
@@ -105,7 +114,11 @@ impl SyntaxHighlighter {
 
         if let Ok(mut guard) = self.cache.lock() {
             if guard.len() >= 4_096 {
-                guard.clear();
+                // Rotate instead of clearing: the previous generation still answers lookups
+                // while the current one refills.
+                if let Ok(mut old) = self.cache_old.lock() {
+                    *old = std::mem::take(&mut guard);
+                }
             }
             guard.insert(key, job.clone());
         }

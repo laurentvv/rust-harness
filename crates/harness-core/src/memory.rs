@@ -38,7 +38,7 @@ impl MemoryStore {
     pub fn save_memory_md(&self, content: &str) -> Result<()> {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("failed to create {}", self.dir.display()))?;
-        atomic_write(&self.memory_md_path(), content.as_bytes())
+        harness_protocol::fsutil::write_atomic(&self.memory_md_path(), content.as_bytes())
             .with_context(|| format!("failed to write {}", self.memory_md_path().display()))
     }
 
@@ -66,7 +66,7 @@ impl MemoryStore {
         {
             entries.push(entry.clone());
             let json = serde_json::to_string_pretty(&entries)?;
-            atomic_write(&json_path, json.as_bytes())?;
+            harness_protocol::fsutil::write_atomic(&json_path, json.as_bytes())?;
             let mut md = self.load_memory_md();
             if !md.ends_with('\n') {
                 md.push('\n');
@@ -79,20 +79,4 @@ impl MemoryStore {
         }
         Ok(())
     }
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        // On Windows, rename fails if target exists; remove-and-rename fallback.
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path)?;
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-    }
-    Ok(())
 }
