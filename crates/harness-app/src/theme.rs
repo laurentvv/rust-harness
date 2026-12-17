@@ -174,6 +174,21 @@ pub fn configure_fonts(ctx: &egui::Context) {
             .push("segoe_symbol".to_owned());
     }
 
+    // Last fallback for CJK: Qwen models sometimes slip Chinese words into their answers,
+    // which otherwise render as empty boxes.
+    if let Ok(cjk) = std::fs::read(r"C:\Windows\Fonts\msyh.ttc") {
+        fonts
+            .font_data
+            .insert("cjk".to_owned(), Arc::new(FontData::from_owned(cjk)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("cjk".to_owned());
+        }
+    }
+
     ctx.set_fonts(fonts);
 }
 

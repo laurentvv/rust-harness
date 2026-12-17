@@ -1,3 +1,4 @@
+mod input;
 mod state;
 mod theme;
 mod widgets;
@@ -40,9 +41,18 @@ struct RustHarnessApp {
     state: UiState,
     engine_handle: Option<tokio::task::JoinHandle<()>>,
     runtime: tokio::runtime::Runtime,
+    /// Keyboard events held back for one frame by `input::hold_typing_behind_click`.
+    pending_input: Vec<egui::Event>,
 }
 
 impl eframe::App for RustHarnessApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        input::hold_typing_behind_click(&mut self.pending_input, raw_input);
+        if !self.pending_input.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.state.drain_updates();
 
@@ -254,6 +264,7 @@ fn main() -> Result<()> {
                 state,
                 engine_handle: Some(handle.join_handle),
                 runtime,
+                pending_input: Vec::new(),
             }))
         }),
     )

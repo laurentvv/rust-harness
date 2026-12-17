@@ -45,7 +45,7 @@ No cloud API keys, no telemetry, no Node.js, no Electron, no Python runtime, and
   - Streaming `flate2` zlib repetition-loop detector
   - Mid-stream preflight abort on unread `edit_file` / `write_file`
   - Auto-retry on malformed XML/DSML tool calls (`<!DSML!>`, `<functioncall>`), `llama-server` HTTP 500 malformed tool-call JSON exceptions, + holdback `<tool_call>` tag parser
-  - Repeated `(tool, canonical_args, sha256(result))` anomaly breaker
+  - Repeated `(tool, canonical_args, sha256(result))` anomaly breaker: `<system-reminder>` nudges, then a hard stop after 8 identical repeats
   - Rejection of truncated `finish_reason == length` tool calls & empty-response recovery
 - **Managed `llama.cpp` Lifecycle**:
   - Win32 `Job Object` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) ensures zero orphan `llama-server` processes.

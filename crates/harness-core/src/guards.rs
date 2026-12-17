@@ -14,6 +14,7 @@ const WINDOW_BYTES: usize = 4_000;
 const STEP_BYTES: usize = 256;
 const MIN_DEFLATE_RATIO: f64 = 0.08;
 const MAX_IDENTICAL_TOOL_CALLS: usize = 5;
+const MAX_STUCK_REPEATS: usize = 8;
 
 /// Streaming zlib repetition-loop detector (ported from ZCode `repetition-loop.ts`).
 ///
@@ -347,6 +348,8 @@ pub struct ResultAnomalyDetector {
     consecutive_sig: Option<String>,
     consecutive_count: usize,
     recent_result_sigs: VecDeque<String>,
+    /// How many times in a row the last call returned the very same result.
+    stuck_count: usize,
 }
 
 impl ResultAnomalyDetector {
@@ -373,6 +376,12 @@ impl ResultAnomalyDetector {
             .iter()
             .filter(|s| s.as_str() == full_sig)
             .count();
+
+        if self.recent_result_sigs.back() == Some(&full_sig) {
+            self.stuck_count += 1;
+        } else {
+            self.stuck_count = 1;
+        }
 
         if self.recent_result_sigs.len() >= 10 {
             self.recent_result_sigs.pop_front();
@@ -403,7 +412,14 @@ impl ResultAnomalyDetector {
     }
 
     /// Resets consecutive and recent-result counters on human interjection.
+    /// The model ignored the nudges: same call, same result, over and over. The turn must end.
+    #[must_use]
+    pub fn is_stuck(&self) -> bool {
+        self.stuck_count >= MAX_STUCK_REPEATS
+    }
+
     pub fn reset_on_user_input(&mut self) {
+        self.stuck_count = 0;
         self.consecutive_sig = None;
         self.consecutive_count = 0;
         self.recent_result_sigs.clear();

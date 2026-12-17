@@ -35,7 +35,42 @@ const SECRET_ENV_MARKERS: &[&str] = &[
     "DSN",
 ];
 
+/// Decodes captured console bytes line by line: UTF-8 when valid, else the OEM code page that
+/// native tools (`ping`, `ipconfig`…) write to a pipe whatever `PowerShell` is configured to.
 #[must_use]
+pub fn decode_console(bytes: &[u8]) -> String {
+    bytes
+        .split_inclusive(|b| *b == b'\n')
+        .map(|line| match std::str::from_utf8(line) {
+            Ok(text) => text.to_owned(),
+            Err(_) => decode_oem(line),
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn decode_oem(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
+
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    let mut wide = vec![0u16; bytes.len()];
+    // SAFETY: both pointers come from live buffers of exactly the lengths passed; a code page
+    // never yields more UTF-16 units than it has input bytes.
+    let written =
+        unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), len) };
+    match usize::try_from(written) {
+        Ok(n) if n > 0 => String::from_utf16_lossy(&wide[..n]),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+#[cfg(not(windows))]
+fn decode_oem(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 fn looks_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     SECRET_ENV_MARKERS.iter().any(|m| upper.contains(m))
@@ -84,6 +119,15 @@ mod tests {
         ] {
             assert!(!looks_secret(name), "{name} should be kept");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn console_output_falls_back_to_the_oem_code_page() {
+        // 0x88 is "e circumflex" in code pages 437 and 850; the second line is already UTF-8.
+        let mut bytes = b"requ\x88te\r\n".to_vec();
+        bytes.extend_from_slice("déjà\n".as_bytes());
+        assert_eq!(decode_console(&bytes), "requête\r\ndéjà\n");
     }
 
     #[test]

@@ -915,59 +915,36 @@ fn composer_id() -> egui::Id {
     egui::Id::unique("main_composer_input")
 }
 
-/// egui only feeds the keyboard to a `TextEdit` that already had focus when it was drawn, and a
-/// click grants focus afterwards. A slow frame (software rendering) batches the click with the
-/// typing that follows, which was then silently lost: grant focus before the field is drawn.
-fn focus_composer_on_press(ui: &egui::Ui, state: &UiState) {
-    if state.show_command_palette || state.show_settings_modal || state.show_goal_modal {
-        return;
-    }
-    let Some(last) = ui.ctx().read_response(composer_id()) else {
-        return;
-    };
-    let pressed_inside = ui.input(|i| {
-        i.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    ..
-                } if last.rect.contains(*pos)
-            )
-        })
-    });
-    // `layer_id_at` rules out a toast or window covering the field.
-    if pressed_inside
-        && ui
-            .input(|i| i.pointer.interact_pos())
-            .and_then(|pos| ui.ctx().layer_id_at(pos))
-            .is_none_or(|layer| layer == last.layer_id)
-    {
-        ui.memory_mut(|m| m.request_focus(composer_id()));
-    }
-}
-
-/// Cuts this frame's input after the first plain Enter and keeps the rest for the next frame, so
-/// that text typed behind Enter is not sent with the message. Returns whether Enter was pressed.
-fn split_input_at_enter(ui: &egui::Ui, deferred: &mut Vec<egui::Event>) -> bool {
+/// Cuts this frame's input after the first key that submits the message (plain Enter, or Tab
+/// while the agent works) and keeps the rest for the next frame, so that text typed behind it is
+/// not sent with the message. Returns the submitting key.
+fn split_input_at_submit(
+    ui: &egui::Ui,
+    busy: bool,
+    deferred: &mut Vec<egui::Event>,
+) -> Option<Key> {
     ui.input_mut(|i| {
-        let enter = i.events.iter().position(|event| {
-            matches!(
-                event,
+        let (index, key) = i
+            .events
+            .iter()
+            .enumerate()
+            .find_map(|(index, event)| match event {
                 egui::Event::Key {
-                    key: Key::Enter,
+                    key,
                     pressed: true,
                     modifiers,
                     ..
-                } if !modifiers.shift
-            )
-        });
-        if let Some(index) = enter {
-            deferred.extend(i.events.split_off(index + 1));
+                } if !modifiers.shift && (*key == Key::Enter || (busy && *key == Key::Tab)) => {
+                    Some((index, *key))
+                }
+                _ => None,
+            })?;
+        deferred.extend(i.events.split_off(index + 1));
+        if key == Key::Tab {
+            // Otherwise the locked TextEdit would insert a tab character.
+            i.events.truncate(index);
         }
-        enter.is_some()
+        Some(key)
     })
 }
 
@@ -1111,9 +1088,11 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
                     i.events = events;
                 });
             }
-            focus_composer_on_press(ui, state);
-            let send_requested = ui.memory(|m| m.has_focus(composer_id()))
-                && split_input_at_enter(ui, &mut state.deferred_input);
+            let submit_key = if ui.memory(|m| m.has_focus(composer_id())) {
+                split_input_at_submit(ui, state.busy, &mut state.deferred_input)
+            } else {
+                None
+            };
             if !state.deferred_input.is_empty() {
                 ui.ctx().request_repaint();
             }
@@ -1127,6 +1106,9 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
                     .id(composer_id())
                     .desired_width(ui.available_width())
                     .desired_rows(3)
+                    // While the agent works Tab queues a follow-up: keep egui from using it to
+                    // move the focus to the next widget.
+                    .lock_focus(state.busy)
                     // Plain Enter sends; only Shift+Enter inserts a newline.
                     .return_key(egui::KeyboardShortcut::new(
                         egui::Modifiers::SHIFT,
@@ -1204,12 +1186,11 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
 
             // Keyboard handling when composer has focus
             if resp.has_focus() {
-                let tab = ui.input(|i| i.key_pressed(Key::Tab));
                 let f2 = ui.input(|i| i.key_pressed(Key::F2));
 
-                if send_requested {
+                if submit_key == Some(Key::Enter) {
                     state.submit_composer(false, false);
-                } else if tab && state.busy {
+                } else if submit_key == Some(Key::Tab) {
                     state.submit_composer(true, false);
                 } else if f2 {
                     state.submit_composer(false, true);
@@ -1266,7 +1247,20 @@ mod tests {
     }
 
     fn frame(ctx: &egui::Context, state: &mut UiState, events: Vec<egui::Event>) {
-        let input = egui::RawInput {
+        let mut pending = Vec::new();
+        run(ctx, state, &mut pending, events);
+        while !pending.is_empty() {
+            run(ctx, state, &mut pending, Vec::new());
+        }
+    }
+
+    fn run(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        pending: &mut Vec<egui::Event>,
+        events: Vec<egui::Event>,
+    ) {
+        let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(900.0, 600.0),
@@ -1275,6 +1269,7 @@ mod tests {
             focused: true,
             ..Default::default()
         };
+        crate::input::hold_typing_behind_click(pending, &mut input);
         ctx.run_ui(input, |ui| show_composer(ui, state))
             .textures_delta
             .clear();
@@ -1369,5 +1364,21 @@ mod tests {
 
         assert_eq!(state.composer_input, "a\nb");
         assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tab_queues_a_follow_up_while_busy() {
+        let ctx = egui::Context::default();
+        let (mut state, mut cmd_rx) = test_state();
+        let pos = composer_pos(&ctx, &mut state);
+        frame(&ctx, &mut state, click(pos));
+        state.busy = true;
+
+        frame(&ctx, &mut state, vec![text("ensuite")]);
+        frame(&ctx, &mut state, vec![key(Key::Tab, egui::Modifiers::NONE)]);
+
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(UiCommand::QueueFollowUp { text }) if text == "ensuite")
+        );
     }
 }

@@ -117,9 +117,10 @@ fn show_diffs_tab(ui: &mut egui::Ui, state: &mut UiState) {
         .unwrap_or("txt");
 
     // Populate cached side-by-side diff rows only when selection or diff_version changes.
-    if state.side_by_side_diff
-        && let (Some(before), Some(after)) = (&diff_item.before_content, &diff_item.after_content)
-    {
+    if state.side_by_side_diff {
+        // A created or deleted file has an empty side, not a different view.
+        let before = diff_item.before_content.as_deref().unwrap_or_default();
+        let after = diff_item.after_content.as_deref().unwrap_or_default();
         let cache_hit = state.cached_sbs_diff.as_ref().is_some_and(|(idx, ver, _)| {
             *idx == state.selected_diff_idx && *ver == state.diff_version
         });
@@ -166,74 +167,29 @@ fn render_side_by_side_diff(
     let half_w = ((ui.available_width() - 12.0) / 2.0).max(120.0);
 
     for (tag, line) in rows {
-        match tag {
-            ChangeTag::Equal => {
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(half_w, 16.0),
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        |ui| {
-                            ui.set_max_width(half_w);
-                            ui.add(
-                                egui::Label::new(highlighter.highlight_line_job(line, ext, None))
-                                    .truncate(),
-                            );
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(half_w, 16.0),
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        |ui| {
-                            ui.set_max_width(half_w);
-                            ui.add(
-                                egui::Label::new(highlighter.highlight_line_job(line, ext, None))
-                                    .truncate(),
-                            );
-                        },
-                    );
-                });
+        let (left, right) = match tag {
+            ChangeTag::Equal => (Some(None), Some(None)),
+            ChangeTag::Delete => (Some(Some(Palette::DANGER_BG)), None),
+            ChangeTag::Insert => (None, Some(Some(Palette::SUCCESS_BG))),
+        };
+        ui.horizontal(|ui| {
+            for background in [left, right] {
+                // Fixed-width cells: a layout sized to its content would let the right column
+                // start wherever the left text happens to end.
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(half_w, 16.0), egui::Sense::hover());
+                let Some(background) = background else {
+                    continue;
+                };
+                let mut cell = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                );
+                let job = highlighter.highlight_line_job(line, ext, background);
+                cell.add(egui::Label::new(job).truncate());
             }
-            ChangeTag::Delete => {
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(half_w, 16.0),
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        |ui| {
-                            ui.set_max_width(half_w);
-                            ui.add(
-                                egui::Label::new(highlighter.highlight_line_job(
-                                    line,
-                                    ext,
-                                    Some(Palette::DANGER_BG),
-                                ))
-                                .truncate(),
-                            );
-                        },
-                    );
-                    ui.add_space(half_w);
-                });
-            }
-            ChangeTag::Insert => {
-                ui.horizontal(|ui| {
-                    ui.add_space(half_w + 8.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(half_w, 16.0),
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        |ui| {
-                            ui.set_max_width(half_w);
-                            ui.add(
-                                egui::Label::new(highlighter.highlight_line_job(
-                                    line,
-                                    ext,
-                                    Some(Palette::SUCCESS_BG),
-                                ))
-                                .truncate(),
-                            );
-                        },
-                    );
-                });
-            }
-        }
+        });
     }
 }
 
@@ -556,4 +512,49 @@ fn show_tasks_memory_tab(ui: &mut egui::Ui, state: &mut UiState) {
                 state.memory_dirty = true;
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_by_side_columns_stay_aligned() {
+        let ctx = egui::Context::default();
+        let highlighter = crate::theme::SyntaxHighlighter::default();
+        let rows = vec![
+            (ChangeTag::Equal, "ab".to_owned()),
+            (ChangeTag::Insert, "cd".to_owned()),
+        ];
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            render_side_by_side_diff(ui, &highlighter, &rows, "rs");
+        });
+        out.textures_delta.clear();
+        let xs = |needle: &str| -> Vec<f32> {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => Some(t.pos.x),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (unchanged, added) = (xs("ab"), xs("cd"));
+        assert_eq!(unchanged.len(), 2);
+        assert!(
+            unchanged[1] > 250.0,
+            "right column starts at mid-width: {unchanged:?}"
+        );
+        assert!(
+            (unchanged[1] - added[0]).abs() < 1.0,
+            "{unchanged:?} vs {added:?}"
+        );
+    }
 }

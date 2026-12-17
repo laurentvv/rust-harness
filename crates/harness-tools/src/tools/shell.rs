@@ -1,4 +1,4 @@
-use crate::powershell::{secret_env_keys, wrap_shell_command};
+use crate::powershell::{decode_console, secret_env_keys, wrap_shell_command};
 use crate::tools::{BoxFuture, Tool, ToolContext, ToolOutput, shell_args_are_readonly};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -187,7 +187,7 @@ where
             match reader.read_until(b'\n', &mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf)
+                    let line = decode_console(&buf)
                         .trim_end_matches(['\r', '\n'])
                         .to_owned();
                     append_tail_line(&jobs, &id, format!("{prefix}{line}"));
@@ -278,8 +278,8 @@ impl Tool for ShellTool {
                 Ok(Err(e)) => Ok(ToolOutput::err(format!("Shell execution error: {e}"))),
                 Ok(Ok(output)) => {
                     let exit_code = output.status.code().unwrap_or(-1);
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stdout = decode_console(&output.stdout);
+                    let stderr = decode_console(&output.stderr);
                     let mut combined = format!("Exit code: {exit_code}\n");
                     if !stdout.trim().is_empty() {
                         combined.push_str("--- stdout ---\n");

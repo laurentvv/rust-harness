@@ -1259,6 +1259,16 @@ impl AgentEngine {
                 break;
             }
 
+            if self.anomaly_detector.is_stuck() {
+                let _ = self.ui_tx.send(AgentUpdate::Toast {
+                    message: "Tour interrompu : le modèle répète le même appel d'outil (garde-fou anti-boucle)."
+                        .to_owned(),
+                    is_error: true,
+                });
+                self.anomaly_detector.reset_on_user_input();
+                break;
+            }
+
             // Drain non-prompt control commands between steps (pause, stop, steer, approval).
             self.drain_control_commands(cmd_rx);
 
@@ -1659,6 +1669,21 @@ impl AgentEngine {
             };
 
             if res.finish_reason == FinishReason::Cancelled {
+                // Keep what was already generated: the user has read it, and it is what the
+                // server's KV cache holds. Half-streamed tool calls are dropped.
+                if !res.content.trim().is_empty() {
+                    self.append_and_emit(
+                        &sid,
+                        SurfaceOp::Append,
+                        EventPayload::AssistantMessage {
+                            reasoning: res.reasoning,
+                            content: res.content,
+                            tool_calls: Vec::new(),
+                            finish_reason: FinishReason::Cancelled,
+                            usage: res.usage,
+                        },
+                    );
+                }
                 self.append_and_emit(
                     &sid,
                     SurfaceOp::Append,
@@ -3613,6 +3638,88 @@ mod tests {
                 "hello".to_owned(),
                 "[Request interrupted by user]".to_owned()
             ]
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn identical_tool_calls_in_a_row_stop_the_turn() {
+        let ws = temp_workspace("stuck");
+        let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"session_metadata\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+        let port =
+            spawn_mock_llama_scripted((0..12).map(|_| MockReply::Sse(call.to_owned())).collect())
+                .await;
+
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let mut engine = AgentEngine::new(ws.clone(), test_config(port), ui_tx).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let run_task = tokio::spawn(async move { engine.run(cmd_rx).await });
+
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                text: "hello".to_owned(),
+            })
+            .unwrap();
+        wait_for_update(
+            &mut ui_rx,
+            |u| matches!(u, AgentUpdate::Toast { message, .. } if message.contains("anti-boucle")),
+        )
+        .await;
+        cmd_tx.send(UiCommand::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), run_task)
+            .await
+            .expect("engine must shut down promptly")
+            .expect("engine task");
+
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let sid = store.list_sessions(&ws).unwrap()[0].id.clone();
+        let results = store
+            .load_events(&sid)
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e.payload, EventPayload::ToolResult(_)))
+            .count();
+        assert_eq!(results, 8);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn interrupting_a_stream_keeps_the_text_already_generated() {
+        let ws = temp_workspace("partial");
+        let port = spawn_mock_llama_scripted(vec![MockReply::Hang(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"half an answer\"}}]}\n\n".to_owned(),
+        )])
+        .await;
+
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let mut engine = AgentEngine::new(ws.clone(), test_config(port), ui_tx).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let run_task = tokio::spawn(async move { engine.run(cmd_rx).await });
+
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                text: "hello".to_owned(),
+            })
+            .unwrap();
+        wait_for_update(&mut ui_rx, |u| {
+            matches!(u, AgentUpdate::Stream(StreamDelta::Content(_)))
+        })
+        .await;
+        cmd_tx.send(UiCommand::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), run_task)
+            .await
+            .expect("engine must shut down promptly")
+            .expect("engine task");
+
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let sid = store.list_sessions(&ws).unwrap()[0].id.clone();
+        let events = store.load_events(&sid).unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.payload,
+                EventPayload::AssistantMessage { content, .. } if content == "half an answer"
+            )),
+            "the partial answer is lost"
         );
         let _ = std::fs::remove_dir_all(&ws);
     }

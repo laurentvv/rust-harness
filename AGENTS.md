@@ -88,3 +88,5 @@ Run the §2 loop (bootstrap → log → sync → re-bootstrap on error). A featu
 - [2026-12-17] GUI visual testing — `PrintWindow`-based captures (computer-use `screenshot` with `window_query`) return stale frames for this DX12 window: capture the real screen (`Graphics.CopyFromScreen` over the window rect) before concluding a widget is not drawn.
 - [2026-12-17] GUI launch — `Start-Process -RedirectStandardOutput/-Error` blocks the calling MCP shell until the app exits; launch through a hidden `powershell -Command "& exe ... *> log"` instead. `tracing` logs go to stdout, not stderr.
 - [2026-12-17] UI performance — under the default WARP renderer one frame costs ~1 s of CPU spread over the Windows thread pool: never add per-frame animations, `ui.spinner()` or unconditional `request_repaint()`; gate them on `state::software_render(ctx)` and only wake the UI on real changes.
+
+- [2026-12-17] GUI automation — under WARP a synthetic click sent during a slow frame lands at the pointer's previous position: move the pointer, wait, then click.

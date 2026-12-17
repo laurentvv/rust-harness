@@ -22,6 +22,9 @@ harness-core = { path = "crates/harness-core" }
 # UI (egui 0.38 GPU-native)
 eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts"] }
 egui = "0.38.1"
+# eframe is built without default features: without these the system clipboard (paste, copy)
+# and clickable links silently do nothing.
+egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard", "links"] }
 egui-phosphor = "0.15.0"
 egui_commonmark = { version = "0.27.0", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting"] }
 syntect = "5.3.0"
@@ -36,7 +39,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "s
 
 # Storage & System
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Storage_Xps"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Storage_Xps"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Tools & Text
