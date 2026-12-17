@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use reqwest::Client;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -95,6 +96,11 @@ pub struct LlamaManager {
     child: Arc<Mutex<Option<ManagedChild>>>,
     state: Arc<Mutex<LlamaServerState>>,
     props: Arc<Mutex<Option<LlamaProps>>>,
+    /// Serializes `ensure_started`/`restart`: the auto-start task, the per-turn fallback and a
+    /// `LlamaRestart` click can otherwise race, one killing the other's loading server.
+    start_lock: tokio::sync::Mutex<()>,
+    /// Bumped on every stop/spawn so stale crash watchers exit instead of watching the new child.
+    start_generation: Arc<AtomicU64>,
 }
 
 impl LlamaManager {
@@ -109,6 +115,8 @@ impl LlamaManager {
             child: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(LlamaServerState::Stopped)),
             props: Arc::new(Mutex::new(None)),
+            start_lock: tokio::sync::Mutex::new(()),
+            start_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -142,8 +150,37 @@ impl LlamaManager {
     }
 
     /// Ensures `llama-server` is running and healthy. Attaches if already live on `host:port`,
-    /// otherwise spawns `cfg.executable` bound to a Win32 Job Object.
+    /// otherwise spawns `cfg.executable` bound to a Win32 Job Object. Calls made while another
+    /// startup is in progress wait for it instead of killing the loading server.
     pub async fn ensure_started(
+        &self,
+        cfg: &LlamaServerConfig,
+        log_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<LlamaProps> {
+        let _guard = self.start_lock.lock().await;
+        self.ensure_started_unlocked(cfg, log_tx).await
+    }
+
+    /// Fetches `/props`, tolerating a few transient failures right after the server starts
+    /// listening. A poisoned `LlamaProps::default()` (empty capabilities, wrong `n_ctx`) would
+    /// silently disable the reasoning controls and skew every compaction threshold.
+    async fn fetch_props_with_retry(&self, base_url: &str) -> Result<LlamaProps> {
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match fetch_props(&self.http, base_url).await {
+                Ok(props) => return Ok(props),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("/props unreachable")))
+    }
+
+    async fn ensure_started_unlocked(
         &self,
         cfg: &LlamaServerConfig,
         log_tx: Option<mpsc::UnboundedSender<String>>,
@@ -151,7 +188,7 @@ impl LlamaManager {
         let base_url = cfg.base_url();
 
         if self.probe_health(&base_url).await {
-            let props = fetch_props(&self.http, &base_url).await.unwrap_or_default();
+            let props = self.fetch_props_with_retry(&base_url).await?;
             *self.props.lock() = Some(props.clone());
             let managed = self.child.lock().is_some();
             *self.state.lock() = LlamaServerState::Healthy { managed };
@@ -282,13 +319,15 @@ impl LlamaManager {
             });
         }
 
+        self.start_generation.fetch_add(1, Ordering::SeqCst);
         *self.child.lock() = Some(ManagedChild { child, _job: job });
+        self.spawn_exit_watcher();
 
         // Poll /health up to 180s (33 GB split MoE model load).
         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         loop {
             if self.probe_health(&base_url).await {
-                let props = fetch_props(&self.http, &base_url).await.unwrap_or_default();
+                let props = self.fetch_props_with_retry(&base_url).await?;
                 *self.props.lock() = Some(props.clone());
                 *self.state.lock() = LlamaServerState::Healthy { managed: true };
                 if let Some(tx) = &log_tx {
@@ -331,6 +370,7 @@ impl LlamaManager {
 
     /// Stops any managed `llama-server.exe` child process cleanly.
     pub async fn stop(&self) {
+        self.start_generation.fetch_add(1, Ordering::SeqCst);
         let managed = self.child.lock().take();
         if let Some(mut m) = managed {
             let _ = m.child.kill().await;
@@ -340,14 +380,58 @@ impl LlamaManager {
         *self.state.lock() = LlamaServerState::Stopped;
     }
 
+    /// Watches the managed child so a crash mid-session surfaces immediately as an `Error`
+    /// state instead of a `Healthy` badge frozen on stale telemetry forever.
+    fn spawn_exit_watcher(&self) {
+        let child = Arc::clone(&self.child);
+        let state = Arc::clone(&self.state);
+        let props = Arc::clone(&self.props);
+        let generation = Arc::clone(&self.start_generation);
+        let watch_generation = generation.load(Ordering::SeqCst);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if generation.load(Ordering::SeqCst) != watch_generation {
+                    return; // stopped or replaced by a newer spawn
+                }
+                let mut guard = child.lock();
+                let Some(managed) = guard.as_mut() else {
+                    return;
+                };
+                match managed.child.try_wait() {
+                    Ok(Some(status)) => {
+                        *child.lock() = None;
+                        *props.lock() = None;
+                        *state.lock() =
+                            LlamaServerState::Error(format!("llama-server exited: {status}"));
+                        warn!("managed llama-server exited unexpectedly: {status}");
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+    }
+
     /// Restarts `llama-server.exe` with potentially updated configuration.
     pub async fn restart(
         &self,
         cfg: &LlamaServerConfig,
         log_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<LlamaProps> {
+        let _guard = self.start_lock.lock().await;
+        let was_managed = self.child.lock().is_some();
         self.stop().await;
-        self.ensure_started(cfg, log_tx).await
+        let base_url = cfg.base_url();
+        if !was_managed && self.probe_health(&base_url).await {
+            // `stop()` has no external process to kill: a plain re-attach would pretend to
+            // restart while nothing (new context size, new model…) actually changed.
+            bail!(
+                "llama-server at {base_url} is external (not managed by rust-harness); stop it manually or change the configured port before restarting"
+            );
+        }
+        self.ensure_started_unlocked(cfg, log_tx).await
     }
 }
 

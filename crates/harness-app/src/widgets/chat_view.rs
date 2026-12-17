@@ -38,6 +38,16 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/llama", "Configurer llama-server / profil VRAM"),
 ];
 
+/// `ui.spinner()` asks for a new frame on every frame. With the CPU software renderer each frame
+/// costs seconds of CPU, so a static hourglass stands in for it there.
+fn busy_indicator(ui: &mut egui::Ui) {
+    if crate::state::software_render(ui.ctx()) {
+        ui.label(RichText::new(regular::HOURGLASS_MEDIUM).color(Palette::TEXT_MUTED));
+    } else {
+        ui.spinner();
+    }
+}
+
 pub fn show_chat_view(ui: &mut egui::Ui, state: &mut UiState) {
     let central_frame = Frame::new()
         .fill(Palette::CANVAS)
@@ -76,7 +86,6 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
     let mut copy_text: Option<String> = None;
     let mut starter_prompt: Option<String> = None;
 
-    let scroll_was_requested = state.scroll_to_bottom_requested;
     let scroll_output = ScrollArea::vertical()
         .id_salt("chat_timeline_scroll")
         .auto_shrink([false, false])
@@ -101,7 +110,15 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                         if *hidden {
                             return;
                         }
-                        show_user_card(ui, text);
+                        if text == "[Request interrupted by user]" {
+                            ui.label(
+                                RichText::new(format!("{} Réponse interrompue", regular::STOP))
+                                    .size(11.5)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                        } else {
+                            show_user_card(ui, text);
+                        }
                         ui.add_space(10.0);
                     }
                     EventPayload::AssistantMessage {
@@ -325,7 +342,7 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                         .inner_margin(Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spinner();
+                                busy_indicator(ui);
                                 ui.label(
                                     RichText::new(format!("{} {}", regular::WRENCH, tb.name))
                                         .strong()
@@ -349,7 +366,7 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                     && state.pending_approvals.is_empty()
                 {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        busy_indicator(ui);
                         if let Some((progress, tokens, tps)) = state.prefill_progress {
                             ui.add(
                                 egui::ProgressBar::new(progress.clamp(0.0, 1.0))
@@ -361,7 +378,11 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                             );
                         } else {
                             ui.label(
-                                RichText::new("Préfill / génération locale en cours...")
+                                RichText::new(if state.paused {
+                                    "Pause demandée : arrêt avant l'étape suivante (F6 pour reprendre)"
+                                } else {
+                                    "Préfill / génération locale en cours..."
+                                })
                                     .size(12.0)
                                     .color(Palette::TEXT_MUTED),
                             );
@@ -447,35 +468,61 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
             }
 
             ui.add_space(16.0);
+            // Re-issued every frame until the bottom is actually reached (see below): a single
+            // request targets the bottom of the current layout, which is stale whenever the
+            // content or the viewport still changes size on the next frames (session load,
+            // composer growth, markdown laid out late, the reply arriving after the request).
             if state.scroll_to_bottom_requested {
                 ui.scroll_to_cursor(Some(Align::BOTTOM));
-                state.scroll_to_bottom_requested = false;
             }
         });
 
-    // Track whether the user scrolled away from the bottom (skip on frames with programmatic scroll).
-    if !scroll_was_requested {
-        let max_scroll =
-            (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
-        if max_scroll > 20.0 {
-            state.stick_to_bottom = scroll_output.state.clamped_offset().y >= max_scroll - 28.0;
-        } else {
-            state.stick_to_bottom = true;
+    // Track whether the user scrolled away from the bottom. Runs on every frame: skipping it
+    // on programmatic-scroll frames is what let the scroll lock fight the user's wheel during
+    // streaming. A pending scroll-to-bottom request is cancelled as soon as the user scrolls,
+    // and otherwise kept until the bottom is reached.
+    let max_scroll = (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
+    let offset = scroll_output.state.clamped_offset().y;
+    let user_scrolled = ui.rect_contains_pointer(scroll_output.inner_rect)
+        && ui.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+        });
+    if user_scrolled {
+        state.scroll_to_bottom_requested = false;
+    }
+    if state.scroll_to_bottom_requested {
+        if offset >= max_scroll - 1.0 {
+            state.scroll_to_bottom_requested = false;
         }
+        state.stick_to_bottom = true;
+    } else {
+        state.stick_to_bottom = max_scroll <= 20.0 || offset >= max_scroll - 28.0;
     }
 
     if !state.stick_to_bottom {
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .small_button(format!("{} Revenir en bas", regular::ARROW_DOWN))
-                    .clicked()
-                {
-                    state.stick_to_bottom = true;
-                    state.scroll_to_bottom_requested = true;
-                }
-            });
-        });
+        // Laid over the bottom-right corner of the timeline: placed after the scroll area it
+        // would land below the composer, out of sight.
+        let size = egui::vec2(132.0, 24.0);
+        let rect = egui::Rect::from_min_size(
+            scroll_output.inner_rect.right_bottom() - size - egui::vec2(18.0, 10.0),
+            size,
+        );
+        if ui
+            .put(
+                rect,
+                egui::Button::new(
+                    RichText::new(format!("{} Revenir en bas", regular::ARROW_DOWN)).size(12.0),
+                )
+                .fill(Palette::CARD),
+            )
+            .clicked()
+        {
+            state.stick_to_bottom = true;
+            state.scroll_to_bottom_requested = true;
+        }
     }
 
     if let Some(txt) = copy_text {
@@ -655,7 +702,7 @@ fn show_thinking_card(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 if streaming {
-                    ui.spinner();
+                    busy_indicator(ui);
                 }
                 let caret = if expanded {
                     regular::CARET_DOWN
@@ -864,6 +911,43 @@ pub fn render_compact_diff(ui: &mut egui::Ui, unified_diff: &str) {
         });
 }
 
+fn composer_id() -> egui::Id {
+    egui::Id::unique("main_composer_input")
+}
+
+/// Cuts this frame's input after the first key that submits the message (plain Enter, or Tab
+/// while the agent works) and keeps the rest for the next frame, so that text typed behind it is
+/// not sent with the message. Returns the submitting key.
+fn split_input_at_submit(
+    ui: &egui::Ui,
+    busy: bool,
+    deferred: &mut Vec<egui::Event>,
+) -> Option<Key> {
+    ui.input_mut(|i| {
+        let (index, key) = i
+            .events
+            .iter()
+            .enumerate()
+            .find_map(|(index, event)| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.shift && (*key == Key::Enter || (busy && *key == Key::Tab)) => {
+                    Some((index, *key))
+                }
+                _ => None,
+            })?;
+        deferred.extend(i.events.split_off(index + 1));
+        if key == Key::Tab {
+            // Otherwise the locked TextEdit would insert a tab character.
+            i.events.truncate(index);
+        }
+        Some(key)
+    })
+}
+
 fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
     // Active `@` file autocomplete or `/` slash command popup above the composer
     let trimmed_end = state.composer_input.trim_end();
@@ -996,20 +1080,55 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
+            // Input held back by `split_input_at_enter` on the previous frame goes first.
+            if !state.deferred_input.is_empty() {
+                let mut events = std::mem::take(&mut state.deferred_input);
+                ui.input_mut(|i| {
+                    events.append(&mut i.events);
+                    i.events = events;
+                });
+            }
+            let submit_key = if ui.memory(|m| m.has_focus(composer_id())) {
+                split_input_at_submit(ui, state.busy, &mut state.deferred_input)
+            } else {
+                None
+            };
+            if !state.deferred_input.is_empty() {
+                ui.ctx().request_repaint();
+            }
+
             let prev_text = state.composer_input.clone();
             let prev_len = prev_text.len();
             let had_paste_event =
                 ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
             let resp = ui.add(
                 egui::TextEdit::multiline(&mut state.composer_input)
-                    .id_salt("main_composer_input")
+                    .id(composer_id())
                     .desired_width(ui.available_width())
                     .desired_rows(3)
+                    // While the agent works Tab queues a follow-up: keep egui from using it to
+                    // move the focus to the next widget.
+                    .lock_focus(state.busy)
+                    // Plain Enter sends; only Shift+Enter inserts a newline.
+                    .return_key(egui::KeyboardShortcut::new(
+                        egui::Modifiers::SHIFT,
+                        Key::Enter,
+                    ))
                     .frame(Frame::new())
                     .hint_text(
                         "Demander une modification, @fichier, /compact, /goal <objectif>…",
                     ),
             );
+
+            // Give the keyboard back once the palette, settings or goal window has closed.
+            if state.modal_was_open
+                && !(state.show_command_palette
+                    || state.show_settings_modal
+                    || state.show_goal_modal)
+            {
+                resp.request_focus();
+                ui.ctx().request_repaint();
+            }
 
             // Reliable Windows Ctrl+V fallback when winit/egui did not emit Event::Paste
             let ctrl_v =
@@ -1067,18 +1186,11 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
 
             // Keyboard handling when composer has focus
             if resp.has_focus() {
-                let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                let shift = ui.input(|i| i.modifiers.shift);
-                let tab = ui.input(|i| i.key_pressed(Key::Tab));
                 let f2 = ui.input(|i| i.key_pressed(Key::F2));
 
-                if enter && !shift {
-                    // Undo the newline egui inserted when Enter was pressed.
-                    if state.composer_input.ends_with('\n') {
-                        state.composer_input.pop();
-                    }
+                if submit_key == Some(Key::Enter) {
                     state.submit_composer(false, false);
-                } else if tab && state.busy {
+                } else if submit_key == Some(Key::Tab) {
                     state.submit_composer(true, false);
                 } else if f2 {
                     state.submit_composer(false, true);
@@ -1086,14 +1198,8 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
             }
 
             ui.add_space(4.0);
+            // The button is placed first so a narrow window truncates the hint, never the button.
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(
-                        "Entrée: Envoyer/Steer · Shift+Entrée: Ligne · Tab: File · F2: Interrompre · F6: Pause · Ctrl+K: Palette",
-                    )
-                    .size(10.5)
-                    .color(Palette::TEXT_DIM),
-                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send_lbl = if state.busy {
                         format!("{} Steer", regular::PAPER_PLANE_RIGHT)
@@ -1109,7 +1215,170 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
                     {
                         state.submit_composer(false, false);
                     }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Entrée: Envoyer/Steer · Shift+Entrée: Ligne · Tab: File · F2: Interrompre · F6: Pause · Ctrl+K: Palette",
+                                )
+                                .size(10.5)
+                                .color(Palette::TEXT_DIM),
+                            )
+                            .truncate(),
+                        );
+                    });
                 });
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_protocol::{AppConfig, UiCommand};
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    fn test_state() -> (UiState, UnboundedReceiver<UiCommand>) {
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (_update_tx, update_rx) = unbounded_channel();
+        let workspace = std::env::temp_dir().join("rust-harness-ui-test-missing");
+        let state = UiState::new(workspace, AppConfig::default(), cmd_tx, update_rx);
+        (state, cmd_rx)
+    }
+
+    fn frame(ctx: &egui::Context, state: &mut UiState, events: Vec<egui::Event>) {
+        let mut pending = Vec::new();
+        run(ctx, state, &mut pending, events);
+        while !pending.is_empty() {
+            run(ctx, state, &mut pending, Vec::new());
+        }
+    }
+
+    fn run(
+        ctx: &egui::Context,
+        state: &mut UiState,
+        pending: &mut Vec<egui::Event>,
+        events: Vec<egui::Event>,
+    ) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        crate::input::hold_typing_behind_click(pending, &mut input);
+        ctx.run_ui(input, |ui| show_composer(ui, state))
+            .textures_delta
+            .clear();
+    }
+
+    fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    fn text(value: &str) -> egui::Event {
+        egui::Event::Text(value.to_owned())
+    }
+
+    /// Lays the composer out once and returns the centre of its text field.
+    fn composer_pos(ctx: &egui::Context, state: &mut UiState) -> egui::Pos2 {
+        frame(ctx, state, Vec::new());
+        ctx.read_response(composer_id())
+            .expect("composer drawn")
+            .rect
+            .center()
+    }
+
+    #[test]
+    fn keeps_text_batched_with_the_click_that_focuses_the_composer() {
+        let ctx = egui::Context::default();
+        let (mut state, _cmd_rx) = test_state();
+        let pos = composer_pos(&ctx, &mut state);
+
+        let mut events = click(pos);
+        events.push(text("Crée"));
+        frame(&ctx, &mut state, events);
+
+        assert_eq!(state.composer_input, "Crée");
+    }
+
+    #[test]
+    fn keys_typed_after_enter_stay_in_the_composer() {
+        let ctx = egui::Context::default();
+        let (mut state, mut cmd_rx) = test_state();
+        let pos = composer_pos(&ctx, &mut state);
+        frame(&ctx, &mut state, click(pos));
+
+        frame(
+            &ctx,
+            &mut state,
+            vec![
+                text("premier"),
+                key(Key::Enter, egui::Modifiers::NONE),
+                text("suite"),
+            ],
+        );
+        frame(&ctx, &mut state, Vec::new());
+
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(UiCommand::SendPrompt { text }) if text == "premier")
+        );
+        assert_eq!(state.composer_input, "suite");
+    }
+
+    #[test]
+    fn shift_enter_inserts_a_newline_without_sending() {
+        let ctx = egui::Context::default();
+        let (mut state, mut cmd_rx) = test_state();
+        let pos = composer_pos(&ctx, &mut state);
+        frame(&ctx, &mut state, click(pos));
+
+        frame(
+            &ctx,
+            &mut state,
+            vec![
+                text("a"),
+                key(Key::Enter, egui::Modifiers::SHIFT),
+                text("b"),
+            ],
+        );
+
+        assert_eq!(state.composer_input, "a\nb");
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tab_queues_a_follow_up_while_busy() {
+        let ctx = egui::Context::default();
+        let (mut state, mut cmd_rx) = test_state();
+        let pos = composer_pos(&ctx, &mut state);
+        frame(&ctx, &mut state, click(pos));
+        state.busy = true;
+
+        frame(&ctx, &mut state, vec![text("ensuite")]);
+        frame(&ctx, &mut state, vec![key(Key::Tab, egui::Modifiers::NONE)]);
+
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(UiCommand::QueueFollowUp { text }) if text == "ensuite")
+        );
+    }
 }

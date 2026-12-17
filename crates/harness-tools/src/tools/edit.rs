@@ -1,15 +1,22 @@
 use crate::edit_matchers::{
     EditOp, apply_edits_bytes, build_unified_diff, decode_preserve_format, encode_preserve_format,
 };
+use crate::fsio::write_atomic;
 use crate::tools::{BoxFuture, Tool, ToolContext, ToolOutput};
 use crate::tracker::resolve_workspace_path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use tracing::warn;
 
 pub struct EditFileTool;
 pub struct WriteFileTool;
 pub struct ApplyPatchTool;
+
+const ADD_MARKER: &str = "*** Add File: ";
+const DELETE_MARKER: &str = "*** Delete File: ";
+const UPDATE_MARKER: &str = "*** Update File: ";
+const END_MARKER: &str = "*** End Patch";
 
 impl Tool for EditFileTool {
     fn name(&self) -> &'static str {
@@ -69,10 +76,7 @@ impl Tool for EditFileTool {
             let lock = ctx.tracker.lock_for(&resolved);
             let _guard = lock.lock().await;
 
-            ctx.tracker.validate_for_edit(&resolved)?;
-            let original_bytes = tokio::fs::read(&resolved)
-                .await
-                .with_context(|| format!("failed to read {}", resolved.display()))?;
+            let original_bytes = ctx.tracker.validate_for_edit(&resolved)?;
             let (has_bom, uses_crlf, before_lf) = decode_preserve_format(&original_bytes)?;
 
             let rel_display = resolved
@@ -87,20 +91,8 @@ impl Tool for EditFileTool {
             let (unified_diff, added_lines, removed_lines) =
                 build_unified_diff(&before_lf, &final_lf, &rel_display);
 
-            tokio::fs::write(&resolved, &final_bytes)
-                .await
-                .with_context(|| format!("failed to write {}", resolved.display()))?;
+            write_atomic(&resolved, &final_bytes).await?;
             ctx.tracker.observe_bytes(&resolved, &final_bytes);
-
-            if let Some(sink) = &ctx.checkpoint_sink {
-                let _ = sink.record_file_change(
-                    &format!("edit_file {rel_display}"),
-                    &resolved,
-                    true,
-                    Some(&before_lf),
-                    Some(&final_lf),
-                );
-            }
 
             let total_lines = final_lf.lines().count();
             let strats: Vec<&str> = applied.strategies.iter().map(|s| s.as_str()).collect();
@@ -113,13 +105,51 @@ impl Tool for EditFileTool {
                 strats.join(", "),
                 unified_diff
             );
-            let spill = ctx.spill.apply("edit_file", &summary)?;
+            // The change is committed: a spill failure must not turn it into a reported error.
+            let spill = ctx.spill.apply_or_inline("edit_file", &summary);
             let mut out = ToolOutput::ok(spill.inline_text);
             out.diff_preview = Some(unified_diff);
             out.spill_path = spill.spill_path;
-            out.files_touched.push(resolved);
+            out.files_touched.push(resolved.clone());
+            record_checkpoint(
+                ctx,
+                &mut out,
+                &format!("edit_file {rel_display}"),
+                &resolved,
+                true,
+                Some(on_disk_text(&original_bytes)?),
+                Some(on_disk_text(&final_bytes)?),
+            );
             Ok(out)
         })
+    }
+}
+
+/// The text exactly as it sits on disk (BOM and CRLF included). Checkpoints store this form so
+/// that `/rewind` restores a file byte for byte instead of normalizing it.
+fn on_disk_text(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).context("file is not valid UTF-8 text")
+}
+
+/// Records a checkpoint for a committed change and, if that fails, says so in the tool result:
+/// a change `/rewind` cannot cover must not look like any other.
+fn record_checkpoint(
+    ctx: &ToolContext,
+    out: &mut ToolOutput,
+    label: &str,
+    resolved: &Path,
+    existed_before: bool,
+    before: Option<&str>,
+    after: Option<&str>,
+) {
+    let Some(sink) = &ctx.checkpoint_sink else {
+        return;
+    };
+    if let Err(e) = sink.record_file_change(label, resolved, existed_before, before, after) {
+        warn!("Checkpoint `{label}` was not recorded: {e}");
+        out.content.push_str(&format!(
+            "\n\n[Warning: this change could not be checkpointed ({e}); `/rewind` will not cover it.]"
+        ));
     }
 }
 
@@ -253,28 +283,20 @@ impl Tool for WriteFileTool {
             let lock = ctx.tracker.lock_for(&resolved);
             let _guard = lock.lock().await;
 
-            ctx.tracker.validate_for_write(&resolved)?;
-            let existed = resolved.exists();
-            let (before_lf, has_bom, uses_crlf) = if existed {
-                let bytes = tokio::fs::read(&resolved).await?;
-                let (b, c, lf) = decode_preserve_format(&bytes)?;
-                (Some(lf), b, c)
-            } else {
-                (None, false, false)
-            };
-
-            if let Some(parent) = resolved.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .with_context(|| format!("failed to create parent dir {}", parent.display()))?;
-            }
+            let (before_bytes, before_lf, has_bom, uses_crlf) =
+                match ctx.tracker.validate_for_write(&resolved)? {
+                    Some(bytes) => {
+                        let (bom, crlf, lf) = decode_preserve_format(&bytes)?;
+                        (Some(bytes), lf, bom, crlf)
+                    }
+                    None => (None, String::new(), false, false),
+                };
+            let existed = before_bytes.is_some();
 
             let raw_lf = content.replace("\r\n", "\n");
             let new_lf = maybe_format_rust_source(&resolved, &raw_lf).await;
             let bytes = encode_preserve_format(has_bom, uses_crlf, &new_lf);
-            tokio::fs::write(&resolved, &bytes)
-                .await
-                .with_context(|| format!("failed to write {}", resolved.display()))?;
+            write_atomic(&resolved, &bytes).await?;
             ctx.tracker.observe_bytes(&resolved, &bytes);
 
             let rel_display = resolved
@@ -284,17 +306,7 @@ impl Tool for WriteFileTool {
                 .into_owned();
 
             let (unified_diff, added, removed) =
-                build_unified_diff(before_lf.as_deref().unwrap_or(""), &new_lf, &rel_display);
-
-            if let Some(sink) = &ctx.checkpoint_sink {
-                let _ = sink.record_file_change(
-                    &format!("write_file {rel_display}"),
-                    &resolved,
-                    existed,
-                    before_lf.as_deref(),
-                    Some(&new_lf),
-                );
-            }
+                build_unified_diff(&before_lf, &new_lf, &rel_display);
 
             let total_lines = new_lf.lines().count();
             let mut out = ToolOutput::ok(format!(
@@ -306,7 +318,16 @@ impl Tool for WriteFileTool {
                 total_lines
             ));
             out.diff_preview = Some(unified_diff);
-            out.files_touched.push(resolved);
+            out.files_touched.push(resolved.clone());
+            record_checkpoint(
+                ctx,
+                &mut out,
+                &format!("write_file {rel_display}"),
+                &resolved,
+                existed,
+                before_bytes.as_deref().map(on_disk_text).transpose()?,
+                Some(on_disk_text(&bytes)?),
+            );
             Ok(out)
         })
     }
@@ -396,147 +417,95 @@ impl Tool for ApplyPatchTool {
 
             // Phase 1: Validate all CAS guards, read originals, and compute all edits in memory.
             // If any file or hunk fails, zero files are mutated on disk.
-            enum PreparedPatch {
-                Write {
-                    resolved: PathBuf,
-                    existed_before: bool,
-                    before_lf: Option<String>,
-                    after_lf: String,
-                    encoded: Vec<u8>,
-                    diff: String,
-                    summary: String,
-                    label: String,
-                },
-                Delete {
-                    path: String,
-                    resolved: PathBuf,
-                    before_lf: String,
-                },
-            }
-
             let mut prepared: Vec<PreparedPatch> = Vec::with_capacity(resolved_actions.len());
             for (resolved, action) in resolved_actions {
                 match action {
                     PatchAction::Add { path, content } => {
-                        let existed_before = resolved.exists();
-                        ctx.tracker.validate_for_write(&resolved)?;
-                        let (had_bom, had_crlf, before_lf) = if existed_before {
-                            let existing = tokio::fs::read(&resolved).await?;
-                            let (bom, crlf, text) = decode_preserve_format(&existing)?;
-                            (bom, crlf, Some(text))
-                        } else {
-                            (false, false, None)
-                        };
+                        let before = ctx.tracker.validate_for_write(&resolved)?;
+                        let (had_bom, had_crlf, before_lf) = decode_optional(&before)?;
                         let raw_lf = content.replace("\r\n", "\n");
                         let lf = maybe_format_rust_source(&resolved, &raw_lf).await;
                         let total_lines = lf.lines().count();
                         let encoded = encode_preserve_format(had_bom, had_crlf, &lf);
-                        let (diff, added, _) =
-                            build_unified_diff(before_lf.as_deref().unwrap_or(""), &lf, &path);
-                        prepared.push(PreparedPatch::Write {
+                        let (diff, added, _) = build_unified_diff(&before_lf, &lf, &path);
+                        prepared.push(PreparedPatch {
                             summary: format!("A {path} (+{added}, {total_lines} total lines)"),
                             label: format!("apply_patch add {path}"),
                             resolved,
-                            existed_before,
-                            before_lf,
-                            after_lf: lf,
-                            encoded,
+                            before,
+                            after: Some(encoded),
                             diff,
                         });
                     }
                     PatchAction::Delete { path } => {
-                        ctx.tracker.validate_for_edit(&resolved)?;
-                        let bytes = tokio::fs::read(&resolved).await?;
-                        let (_, _, before_lf) = decode_preserve_format(&bytes)?;
-                        prepared.push(PreparedPatch::Delete {
-                            path,
+                        let before = ctx.tracker.validate_for_edit(&resolved)?;
+                        prepared.push(PreparedPatch {
+                            summary: format!("D {path}"),
+                            label: format!("apply_patch delete {path}"),
                             resolved,
-                            before_lf,
+                            before: Some(before),
+                            after: None,
+                            diff: String::new(),
                         });
                     }
                     PatchAction::Update { path, hunks } => {
-                        ctx.tracker.validate_for_edit(&resolved)?;
-                        let orig_bytes = tokio::fs::read(&resolved).await?;
-                        let (had_bom, had_crlf, before_lf) = decode_preserve_format(&orig_bytes)?;
+                        let before = ctx.tracker.validate_for_edit(&resolved)?;
+                        let (had_bom, had_crlf, before_lf) = decode_preserve_format(&before)?;
                         let ops = hunks_to_edit_ops(&hunks)?;
-                        let applied = apply_edits_bytes(&orig_bytes, &ops, false, &path)?;
+                        let applied = apply_edits_bytes(&before, &ops, false, &path)?;
                         let final_lf =
                             maybe_format_rust_source(&resolved, &applied.updated_text_lf).await;
                         let final_bytes = encode_preserve_format(had_bom, had_crlf, &final_lf);
                         let (diff, added_lines, removed_lines) =
                             build_unified_diff(&before_lf, &final_lf, &path);
                         let total_lines = final_lf.lines().count();
-                        prepared.push(PreparedPatch::Write {
+                        prepared.push(PreparedPatch {
                             summary: format!(
                                 "M {path} (+{added_lines} / -{removed_lines}, {total_lines} total lines)"
                             ),
                             label: format!("apply_patch update {path}"),
                             resolved,
-                            existed_before: true,
-                            before_lf: Some(before_lf),
-                            after_lf: final_lf,
-                            encoded: final_bytes,
+                            before: Some(before),
+                            after: Some(final_bytes),
                             diff,
                         });
                     }
                 }
             }
 
-            // Phase 2: Commit all validated changes to disk and record checkpoints.
-            let mut summary_lines = Vec::with_capacity(prepared.len());
+            // Phase 2: Commit the validated changes and record their checkpoints. Each file
+            // write is atomic on its own; should a later file fail, the ones already written
+            // are restored from their pre-images so the patch stays all-or-nothing.
+            let total = prepared.len();
+            let mut summary_lines = Vec::with_capacity(total);
             let mut combined_diff = String::new();
-            let mut touched: Vec<PathBuf> = Vec::with_capacity(prepared.len());
-
-            for item in prepared {
-                match item {
-                    PreparedPatch::Write {
-                        resolved,
-                        existed_before,
-                        before_lf,
-                        after_lf,
-                        encoded,
-                        diff,
-                        summary,
-                        label,
-                    } => {
-                        if let Some(parent) = resolved.parent() {
-                            tokio::fs::create_dir_all(parent).await?;
-                        }
-                        tokio::fs::write(&resolved, &encoded).await?;
-                        ctx.tracker.observe_bytes(&resolved, &encoded);
-                        combined_diff.push_str(&diff);
-                        if let Some(sink) = &ctx.checkpoint_sink {
-                            let _ = sink.record_file_change(
-                                &label,
-                                &resolved,
-                                existed_before,
-                                before_lf.as_deref(),
-                                Some(&after_lf),
-                            );
-                        }
+            let mut touched: Vec<PathBuf> = Vec::with_capacity(total);
+            let mut committed: Vec<&PreparedPatch> = Vec::with_capacity(total);
+            let mut failure = None;
+            for item in &prepared {
+                match commit_patch_item(ctx, item).await {
+                    Ok((summary, diff)) => {
                         summary_lines.push(summary);
-                        touched.push(resolved);
+                        combined_diff.push_str(&diff);
+                        touched.push(item.resolved.clone());
+                        committed.push(item);
                     }
-                    PreparedPatch::Delete {
-                        path,
-                        resolved,
-                        before_lf,
-                    } => {
-                        tokio::fs::remove_file(&resolved).await?;
-                        ctx.tracker.observe_absent(&resolved);
-                        if let Some(sink) = &ctx.checkpoint_sink {
-                            let _ = sink.record_file_change(
-                                &format!("apply_patch delete {path}"),
-                                &resolved,
-                                true,
-                                Some(&before_lf),
-                                None,
-                            );
-                        }
-                        summary_lines.push(format!("D {path}"));
-                        touched.push(resolved);
+                    Err(e) => {
+                        failure = Some((item.label.clone(), e));
+                        break;
                     }
                 }
+            }
+            if let Some((label, e)) = failure {
+                let unrestorable = rollback_committed(ctx, &committed).await;
+                let mut message = format!(
+                    "Patch aborted while writing `{label}` ({} of {total} files done); the files already written were restored to their previous content.",
+                    committed.len()
+                );
+                if !unrestorable.is_empty() {
+                    message.push_str(&format!(" Could NOT restore: {}.", unrestorable.join(", ")));
+                }
+                bail!("{message} Cause: {e}");
             }
 
             let body = format!(
@@ -544,7 +513,8 @@ impl Tool for ApplyPatchTool {
                 summary_lines.join("\n"),
                 combined_diff
             );
-            let spill = ctx.spill.apply("apply_patch", &body)?;
+            // Every file is committed: a spill failure must not turn the patch into an error.
+            let spill = ctx.spill.apply_or_inline("apply_patch", &body);
             let mut out = ToolOutput::ok(spill.inline_text);
             out.diff_preview = Some(combined_diff);
             out.spill_path = spill.spill_path;
@@ -552,6 +522,109 @@ impl Tool for ApplyPatchTool {
             Ok(out)
         })
     }
+}
+
+/// One file action of a patch, fully validated and ready to be written.
+struct PreparedPatch {
+    resolved: PathBuf,
+    /// Exact bytes on disk before the patch (`None`: the file did not exist).
+    before: Option<Vec<u8>>,
+    /// Bytes the patch leaves on disk (`None`: the file is deleted).
+    after: Option<Vec<u8>>,
+    label: String,
+    summary: String,
+    diff: String,
+}
+
+/// `(BOM, CRLF, LF text)` of a file that may not exist yet.
+fn decode_optional(bytes: &Option<Vec<u8>>) -> Result<(bool, bool, String)> {
+    Ok(match bytes {
+        Some(b) => decode_preserve_format(b)?,
+        None => (false, false, String::new()),
+    })
+}
+
+/// Writes one prepared patch item to disk, observes it and records its checkpoint. Returns the
+/// `(summary, diff)` pair of the item for the tool report.
+async fn commit_patch_item(ctx: &ToolContext, item: &PreparedPatch) -> Result<(String, String)> {
+    match &item.after {
+        Some(bytes) => {
+            write_atomic(&item.resolved, bytes).await?;
+            ctx.tracker.observe_bytes(&item.resolved, bytes);
+        }
+        None => {
+            tokio::fs::remove_file(&item.resolved)
+                .await
+                .with_context(|| format!("failed to delete {}", item.resolved.display()))?;
+            ctx.tracker.observe_absent(&item.resolved);
+        }
+    }
+    let mut out = ToolOutput::ok(String::new());
+    record_checkpoint(
+        ctx,
+        &mut out,
+        &item.label,
+        &item.resolved,
+        item.before.is_some(),
+        item.before.as_deref().map(on_disk_text).transpose()?,
+        item.after.as_deref().map(on_disk_text).transpose()?,
+    );
+    Ok((item.summary.clone(), item.diff.clone()))
+}
+
+/// Restores the files a patch had already written when a later one failed, newest commit
+/// first. Returns the paths that could not be restored.
+async fn rollback_committed(ctx: &ToolContext, committed: &[&PreparedPatch]) -> Vec<String> {
+    let mut unrestorable = Vec::new();
+    for item in committed.iter().rev() {
+        let outcome: Result<()> = match &item.before {
+            Some(bytes) => write_atomic(&item.resolved, bytes).await.map(|_| {
+                ctx.tracker.observe_bytes(&item.resolved, bytes);
+            }),
+            None => tokio::fs::remove_file(&item.resolved)
+                .await
+                .map(|_| {
+                    ctx.tracker.observe_absent(&item.resolved);
+                })
+                .map_err(anyhow::Error::from),
+        };
+        match outcome {
+            Ok(()) => {
+                // Keep the session's view of the file truthful: it is back to its pre-image.
+                let mut out = ToolOutput::ok(String::new());
+                record_checkpoint(
+                    ctx,
+                    &mut out,
+                    &format!("{} (rolled back)", item.label),
+                    &item.resolved,
+                    item.before.is_some(),
+                    item.after
+                        .as_deref()
+                        .map(on_disk_text)
+                        .transpose()
+                        .ok()
+                        .flatten(),
+                    item.before
+                        .as_deref()
+                        .map(on_disk_text)
+                        .transpose()
+                        .ok()
+                        .flatten(),
+                );
+            }
+            Err(e) => unrestorable.push(format!("{} ({e})", item.resolved.display())),
+        }
+    }
+    unrestorable
+}
+
+/// True for the lines that open a file block or close the patch. Anything else that happens to
+/// start with `*** ` (markdown, a nested marker…) is ordinary content.
+fn is_block_boundary(line: &str) -> bool {
+    line.starts_with(ADD_MARKER)
+        || line.starts_with(DELETE_MARKER)
+        || line.starts_with(UPDATE_MARKER)
+        || line.trim() == END_MARKER
 }
 
 fn parse_structured_patch(text: &str) -> Result<Vec<PatchAction>> {
@@ -563,7 +636,7 @@ fn parse_structured_patch(text: &str) -> Result<Vec<PatchAction>> {
         .ok_or_else(|| anyhow::anyhow!("Missing `*** Begin Patch` marker"))?;
     let end_idx = lines
         .iter()
-        .rposition(|l| l.trim() == "*** End Patch")
+        .rposition(|l| l.trim() == END_MARKER)
         .ok_or_else(|| anyhow::anyhow!("Missing `*** End Patch` marker"))?;
     if end_idx <= start_idx {
         bail!("Invalid patch boundaries");
@@ -573,38 +646,53 @@ fn parse_structured_patch(text: &str) -> Result<Vec<PatchAction>> {
     let mut i = start_idx + 1;
     while i < end_idx {
         let line = lines[i];
-        if let Some(path) = line.strip_prefix("*** Add File: ") {
+        if let Some(path) = line.strip_prefix(ADD_MARKER) {
             i += 1;
             let mut buf = Vec::new();
-            while i < end_idx && !lines[i].starts_with("*** ") {
+            while i < end_idx && !is_block_boundary(lines[i]) {
                 let l = lines[i];
                 buf.push(l.strip_prefix('+').unwrap_or(l));
                 i += 1;
             }
+            let mut content = buf.join("\n");
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
             actions.push(PatchAction::Add {
                 path: path.trim().to_owned(),
-                content: buf.join("\n"),
+                content,
             });
-        } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
+        } else if let Some(path) = line.strip_prefix(DELETE_MARKER) {
             i += 1;
             actions.push(PatchAction::Delete {
                 path: path.trim().to_owned(),
             });
-        } else if let Some(path) = line.strip_prefix("*** Update File: ") {
+        } else if let Some(path) = line.strip_prefix(UPDATE_MARKER) {
             i += 1;
             let mut hunks: Vec<Vec<String>> = Vec::new();
             let mut current_hunk: Vec<String> = Vec::new();
-            while i < end_idx && !lines[i].starts_with("*** ") {
+            while i < end_idx && !is_block_boundary(lines[i]) {
                 let l = lines[i];
                 if l.starts_with("@@") {
                     if !current_hunk.is_empty() {
                         hunks.push(std::mem::take(&mut current_hunk));
                     }
-                } else if l.starts_with(' ') || l.starts_with('+') || l.starts_with('-') {
+                } else if l.starts_with([' ', '+', '-']) {
                     current_hunk.push(l.to_owned());
-                } else if l.is_empty() && !current_hunk.is_empty() {
-                    // Preserve blank context lines whose trailing space was stripped.
-                    current_hunk.push(" ".to_owned());
+                } else if l.is_empty() {
+                    // Preserve blank context lines whose trailing space was stripped; blanks
+                    // before the first hunk line are only layout.
+                    if !current_hunk.is_empty() {
+                        current_hunk.push(" ".to_owned());
+                    }
+                } else {
+                    // Without its prefix the line would silently vanish from the patch (or
+                    // narrow the context) while the tool reports success.
+                    bail!(
+                        "Update File '{}': line {} is missing its ' ', '+' or '-' prefix: {l:?}",
+                        path.trim(),
+                        i + 1
+                    );
                 }
                 i += 1;
             }
@@ -618,8 +706,13 @@ fn parse_structured_patch(text: &str) -> Result<Vec<PatchAction>> {
                 path: path.trim().to_owned(),
                 hunks,
             });
-        } else {
+        } else if line.trim().is_empty() {
             i += 1;
+        } else {
+            // Unknown directives used to be skipped, quietly applying only part of a patch.
+            bail!(
+                "Unexpected line in patch (expected `{ADD_MARKER}`, `{DELETE_MARKER}`, `{UPDATE_MARKER}` or `{END_MARKER}`): {line:?}"
+            );
         }
     }
 
@@ -655,6 +748,54 @@ fn hunks_to_edit_ops(hunks: &[Vec<String>]) -> Result<Vec<EditOp>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spill::SpillPolicy;
+    use crate::tools::{BackgroundJobManager, CheckpointSink, Tool};
+    use crate::tracker::FileTracker;
+    use parking_lot::Mutex;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    /// Checkpoint sink keeping everything it is asked to record.
+    type RecordedChange = (String, bool, Option<String>, Option<String>);
+
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<RecordedChange>>);
+
+    impl CheckpointSink for RecordingSink {
+        fn record_file_change(
+            &self,
+            label: &str,
+            _path: &Path,
+            existed_before: bool,
+            before_content: Option<&str>,
+            after_content: Option<&str>,
+        ) -> Result<()> {
+            self.0.lock().push((
+                label.to_owned(),
+                existed_before,
+                before_content.map(ToOwned::to_owned),
+                after_content.map(ToOwned::to_owned),
+            ));
+            Ok(())
+        }
+    }
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let ws = std::env::temp_dir().join(format!("rh_{tag}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).expect("create workspace");
+        ws
+    }
+
+    fn test_context(ws: &Path, sink: Option<Arc<RecordingSink>>) -> ToolContext {
+        ToolContext {
+            workspace: ws.to_path_buf(),
+            tracker: Arc::new(FileTracker::new()),
+            spill: SpillPolicy::new(ws, 16_000),
+            bg_jobs: Arc::new(BackgroundJobManager::new()),
+            checkpoint_sink: sink.map(|s| s as Arc<dyn CheckpointSink>),
+            metadata_sink: None,
+        }
+    }
 
     #[test]
     fn parses_structured_patch_actions() {
@@ -674,25 +815,14 @@ mod tests {
 
     #[tokio::test]
     async fn read_then_concurrent_edits_serialize_safely() {
-        use crate::spill::SpillPolicy;
         use crate::tools::read::ReadFileTool;
-        use crate::tools::{BackgroundJobManager, Tool, ToolContext};
-        use crate::tracker::FileTracker;
-        use std::sync::Arc;
 
         let ws = std::env::temp_dir().join(format!("rh_edit_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
         let file = ws.join("lib.rs");
         std::fs::write(&file, "fn one() {}\nfn two() {}\n").unwrap();
 
-        let ctx = ToolContext {
-            workspace: ws.clone(),
-            tracker: Arc::new(FileTracker::new()),
-            spill: SpillPolicy::new(&ws, 8000),
-            bg_jobs: Arc::new(BackgroundJobManager::new()),
-            checkpoint_sink: None,
-            metadata_sink: None,
-        };
+        let ctx = test_context(&ws, None);
 
         // Unread edit must fail CAS check.
         assert!(
@@ -732,11 +862,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_patch_is_atomic_on_second_file_failure() {
-        use crate::spill::SpillPolicy;
         use crate::tools::read::ReadFileTool;
-        use crate::tools::shell::BackgroundJobManager;
-        use crate::tracker::FileTracker;
-        use std::sync::Arc;
 
         let ws = std::env::temp_dir().join(format!("rh_patch_atomic_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
@@ -745,14 +871,7 @@ mod tests {
         std::fs::write(&f1, "fn a() { 1 }\n").unwrap();
         std::fs::write(&f2, "fn b() { 2 }\n").unwrap();
 
-        let ctx = ToolContext {
-            workspace: ws.clone(),
-            tracker: Arc::new(FileTracker::new()),
-            spill: SpillPolicy::new(&ws, 16_000),
-            bg_jobs: Arc::new(BackgroundJobManager::new()),
-            checkpoint_sink: None,
-            metadata_sink: None,
-        };
+        let ctx = test_context(&ws, None);
 
         ReadFileTool
             .execute(json!({"path": "a.rs"}), &ctx)
@@ -787,21 +906,9 @@ mod tests {
 
     #[tokio::test]
     async fn write_and_edit_report_total_line_counts() {
-        use crate::spill::SpillPolicy;
-        use crate::tools::BackgroundJobManager;
-        use crate::tracker::FileTracker;
-        use std::sync::Arc;
-
         let ws = std::env::temp_dir().join(format!("rh_line_count_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
-        let ctx = ToolContext {
-            workspace: ws.clone(),
-            tracker: Arc::new(FileTracker::new()),
-            spill: SpillPolicy::new(&ws, 16_000),
-            bg_jobs: Arc::new(BackgroundJobManager::new()),
-            checkpoint_sink: None,
-            metadata_sink: None,
-        };
+        let ctx = test_context(&ws, None);
 
         let w = WriteFileTool
             .execute(json!({"path": "demo.rs", "content": "a\nb\nc\n"}), &ctx)
@@ -832,6 +939,92 @@ mod tests {
         let disk = std::fs::read_to_string(ws.join("valid.rs")).unwrap();
         assert_eq!(disk, "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n");
 
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn checkpoints_keep_bom_and_crlf_for_rewind() {
+        let ws = temp_workspace("checkpoint_bytes");
+        let file = ws.join("notes.txt");
+        std::fs::write(&file, b"\xEF\xBB\xBFline one\r\nline two\r\n").unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let ctx = test_context(&ws, Some(sink.clone()));
+        use crate::tools::read::ReadFileTool;
+        ReadFileTool
+            .execute(json!({"path": "notes.txt"}), &ctx)
+            .await
+            .unwrap();
+        EditFileTool
+            .execute(
+                json!({"path": "notes.txt", "old_string": "two", "new_string": "three"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        // The file kept its format on disk…
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"\xEF\xBB\xBFline one\r\nline three\r\n"
+        );
+        // …and so must the snapshots a rewind restores from: byte for byte, not LF-normalized.
+        let recorded = sink.0.lock();
+        assert_eq!(recorded.len(), 1);
+        let (label, existed, before, after) = &recorded[0];
+        assert!(label.starts_with("edit_file notes.txt") && *existed);
+        assert_eq!(before.as_deref(), Some("\u{FEFF}line one\r\nline two\r\n"));
+        assert_eq!(after.as_deref(), Some("\u{FEFF}line one\r\nline three\r\n"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn patch_parser_refuses_lines_it_would_silently_drop() {
+        let unprefixed = "*** Begin Patch\n*** Update File: a.txt\n@@\n keep\n-lost\n+found\noops\n*** End Patch";
+        let err = parse_structured_patch(unprefixed).unwrap_err().to_string();
+        assert!(err.contains("missing its"), "{err}");
+
+        let unknown = "*** Begin Patch\n*** Move File: a.txt\n*** End Patch";
+        let err = parse_structured_patch(unknown).unwrap_err().to_string();
+        assert!(err.contains("Unexpected line"), "{err}");
+    }
+
+    #[test]
+    fn patch_parser_keeps_stars_in_added_content() {
+        let patch = "*** Begin Patch\n*** Add File: doc.md\n+# Title\n***bold*** text\n*** Update File: b.txt\n@@\n-a\n+b\n*** End Patch";
+        let actions = parse_structured_patch(patch).unwrap();
+        match &actions[0] {
+            PatchAction::Add { path, content } => {
+                assert_eq!(path, "doc.md");
+                assert_eq!(content, "# Title\n***bold*** text\n");
+            }
+            other => panic!("expected an add action, got {other:?}"),
+        }
+        assert!(matches!(actions[1], PatchAction::Update { .. }));
+    }
+
+    #[tokio::test]
+    async fn apply_patch_rolls_back_when_a_later_file_cannot_be_written() {
+        use crate::tools::read::ReadFileTool;
+        let ws = temp_workspace("patch_rollback");
+        let first = ws.join("first.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        // `blocker` is a plain file: nothing can be written "inside" it.
+        std::fs::write(ws.join("blocker"), "not a dir\n").unwrap();
+        let ctx = test_context(&ws, None);
+        ReadFileTool
+            .execute(json!({"path": "first.txt"}), &ctx)
+            .await
+            .unwrap();
+
+        let patch = "*** Begin Patch\n*** Update File: first.txt\n@@\n-first\n+second\n*** Add File: blocker/child.txt\n+boom\n*** End Patch";
+        let err = ApplyPatchTool
+            .execute(json!({"patch": patch}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("restored"), "{err}");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first\n");
+        assert!(!ws.join("blocker").join("child.txt").exists());
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

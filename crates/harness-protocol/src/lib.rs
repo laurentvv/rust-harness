@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod events;
+pub mod fsutil;
 pub mod telemetry;
 pub mod ui_bridge;
 

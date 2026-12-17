@@ -14,6 +14,7 @@ const WINDOW_BYTES: usize = 4_000;
 const STEP_BYTES: usize = 256;
 const MIN_DEFLATE_RATIO: f64 = 0.08;
 const MAX_IDENTICAL_TOOL_CALLS: usize = 5;
+const MAX_STUCK_REPEATS: usize = 8;
 
 /// Streaming zlib repetition-loop detector (ported from ZCode `repetition-loop.ts`).
 ///
@@ -166,30 +167,27 @@ static BAD_PATTERN_RE: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 
 impl AutoRetryPatterns {
     pub fn observe(&mut self, delta: &StreamDelta) -> StreamAction {
-        match delta {
-            StreamDelta::Content(s) | StreamDelta::Reasoning(s) => {
-                self.accumulated.push_str(s);
-                for (name, re) in BAD_PATTERN_RE.iter() {
-                    if re.is_match(&self.accumulated) {
-                        return StreamAction::Abort {
-                            guard: format!("auto_pattern:{name}"),
-                            reason: format!(
-                                "Model emitted malformed tool syntax (`{name}`); aborting for clean retry."
-                            ),
-                        };
-                    }
-                }
-                // Keep a bounded rolling tail so regex matching stays O(1) per streamed token.
-                const MAX_TAIL_BYTES: usize = 256;
-                if self.accumulated.len() > MAX_TAIL_BYTES {
-                    let keep_from = floor_char_boundary(
-                        &self.accumulated,
-                        self.accumulated.len() - MAX_TAIL_BYTES,
-                    );
-                    self.accumulated.drain(..keep_from);
+        // Reasoning regularly quotes malformed tool syntax while the model thinks about
+        // formats; aborting on it kills legitimate turns. Only visible content counts.
+        if let StreamDelta::Content(s) = delta {
+            self.accumulated.push_str(s);
+            for (name, re) in BAD_PATTERN_RE.iter() {
+                if re.is_match(&self.accumulated) {
+                    return StreamAction::Abort {
+                        guard: format!("auto_pattern:{name}"),
+                        reason: format!(
+                            "Model emitted malformed tool syntax (`{name}`); aborting for clean retry."
+                        ),
+                    };
                 }
             }
-            _ => {}
+            // Keep a bounded rolling tail so regex matching stays O(1) per streamed token.
+            const MAX_TAIL_BYTES: usize = 256;
+            if self.accumulated.len() > MAX_TAIL_BYTES {
+                let keep_from =
+                    floor_char_boundary(&self.accumulated, self.accumulated.len() - MAX_TAIL_BYTES);
+                self.accumulated.drain(..keep_from);
+            }
         }
         StreamAction::Continue
     }
@@ -350,6 +348,8 @@ pub struct ResultAnomalyDetector {
     consecutive_sig: Option<String>,
     consecutive_count: usize,
     recent_result_sigs: VecDeque<String>,
+    /// How many times in a row the last call returned the very same result.
+    stuck_count: usize,
 }
 
 impl ResultAnomalyDetector {
@@ -377,10 +377,24 @@ impl ResultAnomalyDetector {
             .filter(|s| s.as_str() == full_sig)
             .count();
 
+        if self.recent_result_sigs.back() == Some(&full_sig) {
+            self.stuck_count += 1;
+        } else {
+            self.stuck_count = 1;
+        }
+
         if self.recent_result_sigs.len() >= 10 {
             self.recent_result_sigs.pop_front();
         }
         self.recent_result_sigs.push_back(full_sig);
+
+        // Read-only inspection commands are *expected* to repeat: the system prompt itself
+        // asks for a final `git_status` before concluding, and re-running unchanged tests is
+        // the documented verification workflow. Only flag genuinely suspicious repetition.
+        const EXPECTED_REPEAT_TOOLS: [&str; 2] = ["git_status", "git_diff"];
+        if EXPECTED_REPEAT_TOOLS.contains(&tool_name) {
+            return None;
+        }
 
         if same_result_hits >= 1 {
             return Some(format!(
@@ -398,7 +412,14 @@ impl ResultAnomalyDetector {
     }
 
     /// Resets consecutive and recent-result counters on human interjection.
+    /// The model ignored the nudges: same call, same result, over and over. The turn must end.
+    #[must_use]
+    pub fn is_stuck(&self) -> bool {
+        self.stuck_count >= MAX_STUCK_REPEATS
+    }
+
     pub fn reset_on_user_input(&mut self) {
+        self.stuck_count = 0;
         self.consecutive_sig = None;
         self.consecutive_count = 0;
         self.recent_result_sigs.clear();

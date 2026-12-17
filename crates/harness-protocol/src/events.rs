@@ -14,6 +14,7 @@ pub enum SurfaceOp {
 
 /// Token & timing usage reported for a single model completion step.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TokenUsage {
     pub prompt_tokens: u32,
     pub cached_tokens: u32,
@@ -39,7 +40,8 @@ pub enum FinishReason {
 }
 
 /// A tool invocation emitted by the model.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ToolCallRecord {
     pub id: String,
     pub name: String,
@@ -49,7 +51,8 @@ pub struct ToolCallRecord {
 }
 
 /// Result of executing a tool call.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ToolResultRecord {
     pub tool_call_id: String,
     pub tool_name: String,
@@ -76,7 +79,8 @@ pub enum ApprovalDecision {
 }
 
 /// Pending approval request sent from engine to UI.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ApprovalRequest {
     pub id: String,
     pub tool_name: String,
@@ -100,30 +104,45 @@ pub struct SessionEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventPayload {
+    // Events are stored for good: every field a later version may add, and every field that
+    // has a natural neutral value, defaults on read so rows written by older binaries keep
+    // loading instead of failing the whole session.
     UserMessage {
         text: String,
+        #[serde(default)]
         hidden: bool,
     },
     AssistantMessage {
+        #[serde(default)]
         reasoning: String,
+        #[serde(default)]
         content: String,
+        #[serde(default)]
         tool_calls: Vec<ToolCallRecord>,
+        #[serde(default)]
         finish_reason: FinishReason,
+        #[serde(default)]
         usage: TokenUsage,
     },
     ToolResult(ToolResultRecord),
     CompactionPrune {
+        #[serde(default)]
         cleared_tool_results: usize,
+        #[serde(default)]
         estimated_tokens_saved: usize,
     },
     CompactionSummary {
         summary: String,
+        #[serde(default)]
         read_files: Vec<String>,
+        #[serde(default)]
         modified_files: Vec<String>,
     },
     CheckpointCreated {
+        #[serde(default)]
         checkpoint_id: i64,
         label: String,
+        #[serde(default)]
         files: Vec<PathBuf>,
     },
     ApprovalAsked {
@@ -135,17 +154,22 @@ pub enum EventPayload {
     },
     GuardTriggered {
         guard: String,
+        #[serde(default)]
         detail: String,
     },
     GoalStatus {
         active: bool,
         objective: String,
+        #[serde(default)]
         round: u32,
+        #[serde(default)]
         max_rounds: u32,
+        #[serde(default)]
         note: String,
     },
     SystemNote {
         text: String,
+        #[serde(default)]
         is_error: bool,
     },
 }

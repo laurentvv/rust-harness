@@ -148,10 +148,16 @@ impl Default for LlamaServerConfig {
 }
 
 impl LlamaServerConfig {
-    /// Base HTTP URL without trailing slash.
+    /// Base HTTP URL without trailing slash. IPv6 literals are bracketed, otherwise reqwest
+    /// rejects `http://::1:9931` outright.
     #[must_use]
     pub fn base_url(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        format!("http://{host}:{}", self.port)
     }
 
     /// Friendly model display name derived from the GGUF file name.
@@ -221,7 +227,7 @@ pub struct ExternalHookConfig {
     pub timeout_secs: u64,
 }
 
-/// Top-level application configuration persisted in `%APPDATA%\rust-harness\config.toml`.
+/// Top-level application configuration persisted in `%APPDATA%\rust-harness\rust-harness\config\config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -268,8 +274,68 @@ pub struct ProjectConfigOverride {
     pub hooks: Option<Vec<ExternalHookConfig>>,
 }
 
+impl ProjectConfigOverride {
+    /// Merges this override into `cfg` (values, then hooks) and sanitizes the result.
+    pub fn apply(&self, cfg: &mut AppConfig) {
+        if let Some(m) = self.approval_mode {
+            cfg.approval_mode = m;
+        }
+        if let Some(c) = self.always_on_max_chars {
+            cfg.always_on_max_chars = c;
+        }
+        if let Some(s) = self.inline_spill_max_chars {
+            cfg.inline_spill_max_chars = s;
+        }
+        if let Some(r) = self.reasoning_effort {
+            cfg.llama.reasoning_effort = r;
+        }
+        if let Some(ctx) = self.ctx_size {
+            cfg.llama.ctx_size = ctx;
+        }
+        if let Some(tc) = self.tool_call_mode {
+            cfg.llama.tool_call_mode = tc;
+        }
+        if let Some(hooks) = &self.hooks {
+            cfg.external_hooks = hooks
+                .iter()
+                .cloned()
+                .map(|mut h| {
+                    h.timeout_secs = h.timeout_secs.clamp(1, 60);
+                    h
+                })
+                .collect();
+        }
+        cfg.sanitize();
+    }
+
+    /// Restores in `cfg` the fields this override replaces to their `global` values. The values
+    /// of a project config are project-scoped: they must neither be written into the global
+    /// config file nor follow the user into another workspace.
+    pub fn unapply(&self, cfg: &mut AppConfig, global: &AppConfig) {
+        if self.approval_mode.is_some() {
+            cfg.approval_mode = global.approval_mode;
+        }
+        if self.always_on_max_chars.is_some() {
+            cfg.always_on_max_chars = global.always_on_max_chars;
+        }
+        if self.inline_spill_max_chars.is_some() {
+            cfg.inline_spill_max_chars = global.inline_spill_max_chars;
+        }
+        if self.reasoning_effort.is_some() {
+            cfg.llama.reasoning_effort = global.llama.reasoning_effort;
+        }
+        if self.ctx_size.is_some() {
+            cfg.llama.ctx_size = global.llama.ctx_size;
+        }
+        if self.tool_call_mode.is_some() {
+            cfg.llama.tool_call_mode = global.llama.tool_call_mode;
+        }
+        cfg.external_hooks.clear();
+    }
+}
+
 impl AppConfig {
-    /// Returns the platform-standard global config path (`%APPDATA%\rust-harness\config.toml`).
+    /// Returns the platform-standard global config path (`%APPDATA%\rust-harness\rust-harness\config\config.toml`).
     #[must_use]
     pub fn global_config_path() -> Option<PathBuf> {
         ProjectDirs::from("dev", "rust-harness", "rust-harness")
@@ -349,43 +415,14 @@ impl AppConfig {
 
     /// Saves configuration atomically to a specific TOML file (temp file + rename).
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
-        }
         let content = toml::to_string_pretty(self).context("failed to serialize config")?;
-        let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, content)
-            .with_context(|| format!("failed to write temp config {}", tmp.display()))?;
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                std::fs::rename(&tmp, path)
-                    .with_context(|| format!("failed to replace config {}", path.display()))?;
-            } else {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e)
-                    .with_context(|| format!("failed to rename config {}", path.display()));
-            }
-        }
-        Ok(())
+        crate::fsutil::write_atomic(path, content.as_bytes())
+            .with_context(|| format!("failed to write config {}", path.display()))
     }
 
     /// Computes the trust fingerprint for a workspace `.rust-harness/config.toml` file.
     pub fn project_override_fingerprint(workspace: &Path) -> Result<Option<String>> {
-        let override_path = workspace.join(".rust-harness").join("config.toml");
-        if !override_path.exists() {
-            return Ok(None);
-        }
-        let bytes = std::fs::read(&override_path)
-            .with_context(|| format!("failed to read {}", override_path.display()))?;
-        let mut hasher = Sha256::new();
-        hasher.update(workspace.to_string_lossy().as_bytes());
-        hasher.update(b":");
-        hasher.update(&bytes);
-        let digest = hasher.finalize();
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        Ok(Some(hex))
+        Ok(read_override_bytes(workspace)?.map(|bytes| fingerprint_override(workspace, &bytes)))
     }
 
     /// Checks whether a workspace override exists and has NOT yet been trusted by the user.
@@ -396,45 +433,36 @@ impl AppConfig {
         }
     }
 
+    /// Returns the override of `workspace` when it exists and its exact content is trusted.
+    pub fn trusted_project_override(
+        &self,
+        workspace: &Path,
+    ) -> Result<Option<ProjectConfigOverride>> {
+        // The file is read exactly once: the bytes that were fingerprinted are the bytes that get
+        // parsed, so the content can no longer be swapped between the trust check and the parse.
+        let Some(bytes) = read_override_bytes(workspace)? else {
+            return Ok(None);
+        };
+        if !self
+            .trusted_project_hashes
+            .contains(&fingerprint_override(workspace, &bytes))
+        {
+            return Ok(None);
+        }
+        let override_path = workspace.join(".rust-harness").join("config.toml");
+        let raw = String::from_utf8(bytes)
+            .with_context(|| format!("{} is not valid UTF-8", override_path.display()))?;
+        let ov: ProjectConfigOverride = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse {}", override_path.display()))?;
+        Ok(Some(ov))
+    }
+
     /// Applies a workspace override only if its fingerprint is trusted.
     pub fn with_trusted_project_override(&self, workspace: &Path) -> Result<Self> {
         let mut merged = self.clone();
-        let override_path = workspace.join(".rust-harness").join("config.toml");
-        let Some(fp) = Self::project_override_fingerprint(workspace)? else {
-            return Ok(merged);
-        };
-        if !self.trusted_project_hashes.contains(&fp) {
-            return Ok(merged);
+        if let Some(ov) = self.trusted_project_override(workspace)? {
+            ov.apply(&mut merged);
         }
-        let raw = std::fs::read_to_string(&override_path)
-            .with_context(|| format!("failed to read {}", override_path.display()))?;
-        let ov: ProjectConfigOverride = toml::from_str(&raw)
-            .with_context(|| format!("failed to parse {}", override_path.display()))?;
-        if let Some(m) = ov.approval_mode {
-            merged.approval_mode = m;
-        }
-        if let Some(c) = ov.always_on_max_chars {
-            merged.always_on_max_chars = c;
-        }
-        if let Some(s) = ov.inline_spill_max_chars {
-            merged.inline_spill_max_chars = s;
-        }
-        if let Some(r) = ov.reasoning_effort {
-            merged.llama.reasoning_effort = r;
-        }
-        if let Some(ctx) = ov.ctx_size {
-            merged.llama.ctx_size = ctx;
-        }
-        if let Some(tc) = ov.tool_call_mode {
-            merged.llama.tool_call_mode = tc;
-        }
-        if let Some(mut hooks) = ov.hooks {
-            for h in &mut hooks {
-                h.timeout_secs = h.timeout_secs.clamp(1, 60);
-            }
-            merged.external_hooks = hooks;
-        }
-        merged.sanitize();
         Ok(merged)
     }
 
@@ -458,6 +486,30 @@ impl AppConfig {
         deduped.truncate(10);
         self.recent_workspaces = deduped;
     }
+}
+
+/// Reads `<workspace>/.rust-harness/config.toml`, or `None` when the file does not exist.
+fn read_override_bytes(workspace: &Path) -> Result<Option<Vec<u8>>> {
+    let override_path = workspace.join(".rust-harness").join("config.toml");
+    match std::fs::read(&override_path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("failed to read {}", override_path.display())),
+    }
+}
+
+/// SHA-256 of the workspace path and the override bytes, binding a trusted hash to one project
+/// and to the exact content the user reviewed.
+fn fingerprint_override(workspace: &Path, bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(workspace.to_string_lossy().as_bytes());
+    hasher.update(b":");
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn strip_unc_prefix(p: &Path) -> PathBuf {
@@ -485,5 +537,46 @@ mod tests {
             decoded.llama.display_model_name(),
             "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS"
         );
+    }
+
+    #[test]
+    fn project_override_applies_only_when_trusted() {
+        let ws = std::env::temp_dir().join("rh_cfg_project_override");
+        let _ = std::fs::remove_dir_all(&ws);
+        let dir = ws.join(".rust-harness");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let toml_src = "approval_mode = \"yolo\"\nctx_size = 8192\n\n[[hooks]]\nname = \"guard\"\nphase = \"pre_tool_use\"\ncommand = \"Write-Output no\"\n";
+        std::fs::write(dir.join("config.toml"), toml_src).expect("write override");
+
+        let cfg = AppConfig::default();
+        let fp = AppConfig::project_override_fingerprint(&ws)
+            .unwrap()
+            .expect("override present");
+        assert_eq!(cfg.needs_project_trust(&ws).unwrap(), Some(fp.clone()));
+
+        // Untrusted: the override, including its hooks, must be ignored entirely.
+        let untrusted = cfg.with_trusted_project_override(&ws).unwrap();
+        assert_eq!(untrusted.approval_mode, ApprovalMode::Safe);
+        assert!(untrusted.external_hooks.is_empty());
+
+        // Trusted: scalar values merge and the project hooks become active.
+        let mut trusted_cfg = cfg.clone();
+        trusted_cfg.trusted_project_hashes.insert(fp);
+        assert_eq!(trusted_cfg.needs_project_trust(&ws).unwrap(), None);
+        let trusted = trusted_cfg.with_trusted_project_override(&ws).unwrap();
+        assert_eq!(trusted.approval_mode, ApprovalMode::Yolo);
+        assert_eq!(trusted.llama.ctx_size, 8192);
+        assert_eq!(trusted.external_hooks.len(), 1);
+
+        // Trust is bound to the content: editing the file asks for trust again.
+        std::fs::write(dir.join("config.toml"), format!("{toml_src}# edited\n"))
+            .expect("rewrite override");
+        assert!(trusted_cfg.needs_project_trust(&ws).unwrap().is_some());
+
+        // The global config file never carries project hooks over to other workspaces.
+        let encoded = toml::to_string_pretty(&trusted).expect("serialize");
+        assert!(!encoded.contains("hooks"));
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

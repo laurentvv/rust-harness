@@ -21,6 +21,7 @@ pub fn compute_context_breakdown(
     events: &[SessionEvent],
     system_tokens: usize,
     agents_tokens: usize,
+    memory_tokens: usize,
     skills_tokens: usize,
     microcompacted: bool,
     ctx_cfg: &ContextConfig,
@@ -91,6 +92,7 @@ pub fn compute_context_breakdown(
     ContextBreakdown {
         system_tokens,
         agents_tokens,
+        memory_tokens,
         skills_tokens,
         conversation_tokens: conv_tokens,
         tool_results_tokens: tool_tokens,
@@ -652,7 +654,7 @@ mod tests {
 
         // Immediately after partial compaction (seq 5), pre-compaction usage on seq 4 is stale
         // and must NOT be trusted (otherwise auto-compact loops back-to-back).
-        let bd = compute_context_breakdown(&events, 100, 0, 0, false, &ContextConfig::default());
+        let bd = compute_context_breakdown(&events, 100, 0, 0, 0, false, &ContextConfig::default());
         let (proj, is_exact) = estimate_projected_context_tokens(&events, &bd, 200, false);
         assert!(!is_exact);
         assert!(proj < 1200);
@@ -678,7 +680,7 @@ mod tests {
             },
         });
         let bd2 =
-            compute_context_breakdown(&with_post, 100, 0, 0, false, &ContextConfig::default());
+            compute_context_breakdown(&with_post, 100, 0, 0, 0, false, &ContextConfig::default());
         let (proj2, is_exact2) = estimate_projected_context_tokens(&with_post, &bd2, 200, false);
         assert!(is_exact2);
         assert_eq!(proj2, 450);

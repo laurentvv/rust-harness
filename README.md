@@ -12,7 +12,7 @@
 
 # rust-harness
 
-A **100% Rust, native** desktop and CLI local AI coding agent (`eframe` / `egui` 0.38, defaulting to CPU software rendering via DX12 WARP so 100% of GPU VRAM stays dedicated to inference and the UI is immune to Vulkan TDRs; pass `--gpu` to enable hardware UI rendering), purpose-built for **local-only inference** with **`llama-server`** (`llama.cpp`) and **`Qwen4-35B-A3B-Uncensored`** (GGUF MoE).
+A **100% Rust, native** desktop and CLI local AI coding agent (`eframe` / `egui` 0.38, defaulting to CPU software rendering via DX12 WARP so 100% of GPU VRAM stays dedicated to inference and the UI is immune to Vulkan TDRs; pass `--gpu` to enable hardware UI rendering; under WARP every frame costs CPU across the whole thread pool, so the UI only repaints on real changes, caps engine-driven repaints at ~4/s and replaces spinners/pulses with static indicators), purpose-built for **local-only inference** with **`llama-server`** (`llama.cpp`) and **`Qwen4-35B-A3B-Uncensored`** (GGUF MoE).
 
 No cloud API keys, no telemetry, no Node.js, no Electron, no Python runtime, and no GitHub Actions — the entire IDE experience, agent loop, toolset, SQLite WAL store, and `llama-server` lifecycle compile into a single native binary (`rust-harness.exe`).
 
@@ -27,7 +27,7 @@ No cloud API keys, no telemetry, no Node.js, no Electron, no Python runtime, and
 - **KV-Cache-First Architecture (`f_keep` ≈ 100%)**:
   - Immutable Node 0 system prompt verified by checksums (`AGENTS.md`, skills, and dynamic state changes append cleanly as trailing `<system-reminder>` messages).
   - Deterministic `render_tool_result_content()` between live execution and SQLite replay.
-  - **2-Tier KV-Safe Auto-Compaction**: idle-time Tier-1 Microcompact (`idle_microcompact_mins`) keeps hot sessions at 98–100% prefix reuse (`--cache-reuse 256`), while Tier-2 Full Auto-Compact triggers at 86% context with `SurfaceOp::Replace` range preservation, `keep_recent_tokens` recent-tail retention, circuit breaker, and deterministic overflow recovery.
+  - **2-Tier KV-Safe Auto-Compaction**: idle-time Tier-1 Microcompact (`idle_microcompact_mins`) keeps hot sessions at 98–100% prefix reuse (llama.cpp prompt caching; `--cache-reuse 256` is also passed, but llama-server disables it with a warning on contexts that cannot shift KV, such as the default Qwen model), while Tier-2 Full Auto-Compact triggers at 86% context with `SurfaceOp::Replace` range preservation, `keep_recent_tokens` recent-tail retention, circuit breaker, and deterministic overflow recovery.
   - Real-time KV prefill progress bar parsed straight from `llama-server` timing logs (`prompt processing` tokens/s & %).
 - **Obsidian GPU-Native IDE (`egui` 0.38 `wgpu`)**:
   - Multi-turn streaming timeline with collapsible `<think>` reasoning blocks, live diff cards, capped scrollable approval cards, sticky approval alert, `Ctrl+K` command & session palette (`↑`/`↓`/`Enter`), `@file` autocomplete, and `/` slash commands.
@@ -45,7 +45,7 @@ No cloud API keys, no telemetry, no Node.js, no Electron, no Python runtime, and
   - Streaming `flate2` zlib repetition-loop detector
   - Mid-stream preflight abort on unread `edit_file` / `write_file`
   - Auto-retry on malformed XML/DSML tool calls (`<!DSML!>`, `<functioncall>`), `llama-server` HTTP 500 malformed tool-call JSON exceptions, + holdback `<tool_call>` tag parser
-  - Repeated `(tool, canonical_args, sha256(result))` anomaly breaker
+  - Repeated `(tool, canonical_args, sha256(result))` anomaly breaker: `<system-reminder>` nudges, then a hard stop after 8 identical repeats
   - Rejection of truncated `finish_reason == length` tool calls & empty-response recovery
 - **Managed `llama.cpp` Lifecycle**:
   - Win32 `Job Object` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) ensures zero orphan `llama-server` processes.
@@ -88,6 +88,7 @@ Open or switch target repositories at any time using any of these methods:
 - `Ctrl + O` — Open / switch workspace directory
 - `Ctrl + K` — Open Command Palette
 - `/` commands: `/open [path]`, `/compact`, `/microcompact`, `/rewind`, `/branch [title]`, `/goal <objective>`, `/review [focus]`, `/clear`, `/context`, `/memory`, `/llama`
+- **Revert** in the Diffs tab restores a file to its state at session start and needs a second click to confirm; a file created during the session is deleted. The workspace `.rust-harness/` folder gets a `.gitignore` that keeps the session database and spills out of git.
 
 ---
 
@@ -123,6 +124,8 @@ cargo build --release
 
 # Or run headless CLI mode against an existing or managed llama-server
 .\target\release\rust-harness.exe C:\path\to\project --headless "Inspect Cargo.toml and summarize the workspace."
+# stdout = the answer only; reasoning, errors and logs go to stderr (llama-server lines: $env:RUST_LOG="debug").
+# --no-autostart never spawns llama-server: the turn fails if none is reachable.
 ```
 
 ---

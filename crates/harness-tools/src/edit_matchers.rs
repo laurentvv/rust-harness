@@ -257,29 +257,43 @@ pub fn find_cascading_match(
 
     // 6. Indentation flexible (>= 2 lines, preserves relative indent & reindents replacement)
     if old_lines.len() >= 2
-        && let Some((start_line, end_line, base_indent)) =
+        && let Some((start_line, end_line)) =
             match_indentation_flexible(&content_lines, &old_lines)?
     {
-        let s = line_spans[start_line].0;
-        let e = line_spans[end_line - 1].1;
-        let reindented = reindent_block(new_str, &base_indent);
-        return Ok((s, e, reindented, MatchStrategy::IndentationFlexible));
+        return Ok(replaced_block(
+            &content_lines,
+            &line_spans,
+            start_line,
+            end_line,
+            new_str,
+            MatchStrategy::IndentationFlexible,
+        ));
     }
 
     // 7. Line trimmed
     if let Some((start_line, end_line)) = match_lines_trimmed(&content_lines, &old_lines)? {
-        let s = line_spans[start_line].0;
-        let e = line_spans[end_line - 1].1;
-        return Ok((s, e, new_str.to_owned(), MatchStrategy::LineTrimmed));
+        return Ok(replaced_block(
+            &content_lines,
+            &line_spans,
+            start_line,
+            end_line,
+            new_str,
+            MatchStrategy::LineTrimmed,
+        ));
     }
 
     // 8. Block anchor (>= 3 lines: exact trimmed first & last line + avg Levenshtein >= 0.8)
     if old_lines.len() >= 3
         && let Some((start_line, end_line)) = match_block_anchor(&content_lines, &old_lines)?
     {
-        let s = line_spans[start_line].0;
-        let e = line_spans[end_line - 1].1;
-        return Ok((s, e, new_str.to_owned(), MatchStrategy::BlockAnchor));
+        return Ok(replaced_block(
+            &content_lines,
+            &line_spans,
+            start_line,
+            end_line,
+            new_str,
+            MatchStrategy::BlockAnchor,
+        ));
     }
 
     bail!("old_string did not match anywhere in file (tried all 8 matching strategies)")
@@ -402,9 +416,11 @@ fn unescape_basic(s: &str) -> String {
                 }
                 Some('r') => {
                     chars.next();
-                    // Normalize `\r\n` to `\n` so CRLF encoding never produces `\r\r\n`.
-                    if chars.peek().copied() == Some('\\') {
-                        // Let subsequent `\n` emit `\n`; drop standalone `\r`.
+                    // The file text is LF-normalized, where a lone CR became `\n`. A `\r\n`
+                    // escape pair must still collapse into one newline, emitted by the `\n`.
+                    let mut pair = chars.clone();
+                    if pair.next() != Some('\\') || pair.next() != Some('n') {
+                        out.push('\n');
                     }
                 }
                 Some('"') => {
@@ -483,34 +499,58 @@ fn match_lines_trimmed(
 fn match_indentation_flexible(
     content_lines: &[&str],
     old_lines: &[&str],
-) -> Result<Option<(usize, usize, String)>> {
+) -> Result<Option<(usize, usize)>> {
     let n = old_lines.len();
     if n < 2 || content_lines.len() < n {
         return Ok(None);
     }
     let old_norm = strip_common_indent(old_lines);
-    let mut found: Option<(usize, usize, String)> = None;
+    let mut found: Option<(usize, usize)> = None;
     for start in 0..=content_lines.len() - n {
         if content_lines[start].trim() != old_lines[0].trim() {
             continue;
         }
         let slice = &content_lines[start..start + n];
-        let slice_norm = strip_common_indent(slice);
-        if slice_norm == old_norm {
+        if strip_common_indent(slice) == old_norm {
             if found.is_some() {
                 bail!("old_string matched multiple locations under flexible indentation");
             }
-            let base_indent = slice
-                .iter()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| leading_ws(l))
-                .min_by_key(|ws| ws.len())
-                .unwrap_or("")
-                .to_owned();
-            found = Some((start, start + n, base_indent));
+            found = Some((start, start + n));
         }
     }
     Ok(found)
+}
+
+/// Replaces lines `[start_line, end_line)` with `new_str`, re-indented to the block's own base
+/// indentation. These strategies match precisely because the model's indentation is off, so the
+/// replacement must not carry that indentation over (rustfmt repairs `.rs` files; nothing
+/// repairs Python or YAML).
+fn replaced_block(
+    content_lines: &[&str],
+    line_spans: &[(usize, usize)],
+    start_line: usize,
+    end_line: usize,
+    new_str: &str,
+    strategy: MatchStrategy,
+) -> (usize, usize, String, MatchStrategy) {
+    let base_indent = slice_base_indent(&content_lines[start_line..end_line]);
+    (
+        line_spans[start_line].0,
+        line_spans[end_line - 1].1,
+        reindent_block(new_str, &base_indent),
+        strategy,
+    )
+}
+
+/// Shortest leading whitespace among the non-empty lines of a block.
+fn slice_base_indent(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| leading_ws(l))
+        .min_by_key(|ws| ws.len())
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn strip_common_indent(lines: &[&str]) -> Vec<String> {
@@ -647,5 +687,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s8, MatchStrategy::BlockAnchor);
+    }
+
+    #[test]
+    fn fuzzy_line_matches_keep_the_block_indentation() {
+        // Classic off-by-one-base edit: the model kept the block's relative indentation but
+        // shifted everything 4 columns left. Only the flexible/trimmed strategies can match,
+        // and the replacement must be re-indented to the block's own base instead of being
+        // inserted with the model's flat indentation.
+        let content = "fn f() {\n    if ready {\n        step_one();\n    }\n}\n";
+        let (s, e, repl, strat) = find_cascading_match(
+            content,
+            "if ready {\n    step_one();\n}",
+            "if ready {\n    step_two();\n}",
+        )
+        .unwrap();
+        assert_eq!(strat, MatchStrategy::IndentationFlexible);
+        assert_eq!(&content[..s], "fn f() {\n");
+        assert_eq!(&content[e..], "\n}\n");
+        assert_eq!(repl, "    if ready {\n        step_two();\n    }");
+
+        // Fully flat replacement (no relative indentation at all): at minimum the block's base
+        // must be applied instead of the model's column 0.
+        let (_, _, flat, strat) = find_cascading_match(
+            content,
+            "if ready {\nstep_one();\n}",
+            "if ready {\nstep_two();\n}",
+        )
+        .unwrap();
+        assert_eq!(strat, MatchStrategy::LineTrimmed);
+        assert!(flat.starts_with("    if ready {"), "{flat:?}");
+    }
+
+    #[test]
+    fn escape_normalization_maps_a_lone_cr_to_a_newline() {
+        let content = "alpha\nbeta\n";
+        let (s, e, repl, strat) =
+            find_cascading_match(content, r"alpha\rbeta", r"alpha\rgamma").unwrap();
+        assert_eq!(strat, MatchStrategy::EscapeNormalized);
+        assert_eq!(&content[s..e], "alpha\nbeta");
+        assert_eq!(repl, "alpha\ngamma");
+
+        // A `\r\n` escape pair stays a single newline.
+        let (_, _, repl, _) =
+            find_cascading_match(content, r"alpha\r\nbeta", r"alpha\r\ngamma").unwrap();
+        assert_eq!(repl, "alpha\ngamma");
     }
 }

@@ -40,6 +40,7 @@ impl SpillPolicy {
 
         std::fs::create_dir_all(&self.spill_dir)
             .with_context(|| format!("failed to create spill dir {}", self.spill_dir.display()))?;
+        prune_artifacts_once(&self.spill_dir);
         let filename = format!("{}-{}.txt", sanitize_name(tool_name), Uuid::new_v4());
         let spill_path = self.spill_dir.join(filename);
         std::fs::write(&spill_path, text)
@@ -72,6 +73,51 @@ impl SpillPolicy {
             spill_path: Some(spill_path),
             was_spilled: true,
         })
+    }
+
+    /// [`Self::apply`] for an output built after a change has already been committed: if the
+    /// full output cannot be saved, the inline excerpt is returned instead of an error, so a
+    /// successful edit is never reported as failed over a log file.
+    #[must_use]
+    pub fn apply_or_inline(&self, tool_name: &str, text: &str) -> SpillOutcome {
+        self.apply(tool_name, text).unwrap_or(SpillOutcome {
+            inline_text: text.to_owned(),
+            spill_path: None,
+            was_spilled: false,
+        })
+    }
+}
+
+/// Age at which spilled outputs and screenshots are deleted.
+const ARTIFACT_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Deletes the artifacts older than `ARTIFACT_RETENTION` in `dir`, once per process and
+/// directory. Spills and screenshots are only ever added to otherwise.
+pub fn prune_artifacts_once(dir: &Path) {
+    static PRUNED: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+        std::sync::Mutex::new(None);
+    if !PRUNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(dir.to_path_buf())
+    {
+        return;
+    }
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(ARTIFACT_RETENTION)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let expired = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|modified| modified < cutoff);
+        if expired {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 

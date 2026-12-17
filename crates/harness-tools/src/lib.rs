@@ -3,6 +3,8 @@
 //! background jobs and env scrubbing, git inspection, todos/criteria, and skill loader.
 
 pub mod edit_matchers;
+pub mod fsio;
+pub mod powershell;
 pub mod readonly_shell;
 pub mod spill;
 pub mod tools;
@@ -12,6 +14,7 @@ pub use edit_matchers::{
     AppliedEdits, EditOp, MatchStrategy, apply_edits_bytes, build_unified_diff,
     find_cascading_match,
 };
+pub use powershell::{secret_env_keys, wrap_shell_command};
 pub use readonly_shell::is_readonly_shell_command;
 pub use spill::{SpillOutcome, SpillPolicy};
 pub use tools::{
