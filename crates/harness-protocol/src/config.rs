@@ -109,6 +109,17 @@ pub struct LlamaServerConfig {
     pub cache_type_v: String,
     pub flash_attn: bool,
     pub cache_ram_mib: u32,
+    /// llama.cpp weight loading mode: empty (mmap default) or `none` (read all
+    /// weights up front). `none` roughly halves RAM use and speeds up prompt
+    /// processing when `--fit` places expert tensors on the CPU (llama.cpp
+    /// recommends it for that setup); loading takes a few seconds longer.
+    #[serde(default)]
+    pub load_mode: String,
+    /// llama.cpp speculative decoding type (see `--spec-type`), empty = none.
+    /// For Qwen4/DeepSeek MTP models, `draft-mtp` uses the embedded nextn
+    /// layer as its own draft — big generation speedups on coding workloads.
+    #[serde(default)]
+    pub spec_type: String,
     pub reasoning_effort: ReasoningEffort,
     pub temperature: f32,
     pub top_p: f32,
@@ -135,6 +146,8 @@ impl Default for LlamaServerConfig {
             cache_type_v: "q8_0".to_owned(),
             flash_attn: true,
             cache_ram_mib: 4_096,
+            load_mode: String::new(),
+            spec_type: String::new(),
             reasoning_effort: ReasoningEffort::Medium,
             temperature: 0.6,
             top_p: 0.95,
