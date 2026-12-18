@@ -1239,6 +1239,11 @@ impl AgentEngine {
         let mut truncated_tool_calls = 0u32;
         let mut step_count = 0u32;
         const MAX_STEPS_PER_TURN: u32 = 64;
+        // Automatic mid-turn recoveries after un-recoverable guard failures (see
+        // `RECOVERY_PROMPT`): a fresh generation reads the error + the chunked-write
+        // instruction instead of the turn dying and waiting for the user to re-prompt.
+        let mut turn_recoveries = 0u32;
+        const MAX_TURN_RECOVERIES: u32 = 2;
 
         loop {
             if cancel.is_cancelled() {
@@ -1601,6 +1606,44 @@ impl AgentEngine {
                         });
                         continue;
                     }
+                    Err(e) if is_malformed_tool_json_error(&e) => {
+                        // Identical-shaped retries failed 3/3: the model keeps re-emitting
+                        // the same oversized call because its reasoning already contains the
+                        // full content. Same-turn nudges cannot fix that - restart the work
+                        // from a fresh generation that reads the failure + the chunked plan.
+                        if turn_recoveries >= MAX_TURN_RECOVERIES {
+                            return Err(e);
+                        }
+                        turn_recoveries += 1;
+                        self.append_and_emit(
+                            &sid,
+                            SurfaceOp::MetadataOnly,
+                            EventPayload::SystemNote {
+                                text: format!(
+                                    "JSON d'outil toujours rejeté après 3 essais — reprise automatique {turn_recoveries}/{MAX_TURN_RECOVERIES} : nouvelle tentative avec plan d'écriture par fragments."
+                                ),
+                                is_error: true,
+                            },
+                        );
+                        self.append_and_emit(
+                            &sid,
+                            SurfaceOp::Append,
+                            EventPayload::UserMessage {
+                                text: RECOVERY_PROMPT.to_owned(),
+                                hidden: false,
+                            },
+                        );
+                        let updated_events = self.store.load_events(&sid)?;
+                        messages = EventStore::derive_messages(
+                            &updated_events,
+                            &self.prompt_assembly.system_prompt,
+                            self.microcompacted
+                                .then_some(self.config.context.keep_recent_tool_results),
+                            self.microcompacted
+                                .then_some(self.config.context.prune_old_reasoning_turns),
+                        );
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 };
 
@@ -1781,8 +1824,39 @@ impl AgentEngine {
                 }
                 truncated_tool_calls += 1;
                 if truncated_tool_calls >= 4 {
-                    anyhow::bail!(
-                        "Arrêt après 4 appels d'outil tronqués (`finish_reason == length`)."
+                    if turn_recoveries >= MAX_TURN_RECOVERIES {
+                        anyhow::bail!(
+                            "Arrêt après 4 appels d'outil tronqués (`finish_reason == length`)."
+                        );
+                    }
+                    turn_recoveries += 1;
+                    truncated_tool_calls = 0;
+                    self.append_and_emit(
+                        &sid,
+                        SurfaceOp::MetadataOnly,
+                        EventPayload::SystemNote {
+                            text: format!(
+                                "Contenu trop volumineux pour un seul appel d'outil — reprise automatique {turn_recoveries}/{MAX_TURN_RECOVERIES} avec plan d'écriture par fragments."
+                            ),
+                            is_error: true,
+                        },
+                    );
+                    self.append_and_emit(
+                        &sid,
+                        SurfaceOp::Append,
+                        EventPayload::UserMessage {
+                            text: RECOVERY_PROMPT.to_owned(),
+                            hidden: false,
+                        },
+                    );
+                    let updated_events = self.store.load_events(&sid)?;
+                    messages = EventStore::derive_messages(
+                        &updated_events,
+                        &self.prompt_assembly.system_prompt,
+                        self.microcompacted
+                            .then_some(self.config.context.keep_recent_tool_results),
+                        self.microcompacted
+                            .then_some(self.config.context.prune_old_reasoning_turns),
                     );
                 }
                 continue;
@@ -2983,6 +3057,11 @@ fn is_context_length_error(err: &anyhow::Error) -> bool {
         || s.contains("n_ctx")
         || s.contains("maximum context length")
 }
+
+/// Injected as a fresh user message when guard retries are exhausted: the next
+/// generation reads it with the failure already in history and restarts the
+/// work with a chunked plan instead of repeating the same oversized call.
+const RECOVERY_PROMPT: &str = "Your previous attempt failed: one tool call carried more content than fits in a single response, and the identical retries were rejected. Restart that work now with a chunked plan: first `write_file` containing only the first ~150 lines of the target file, then append the remaining sections with `edit_file` calls of ~100 lines each. Never put more than ~150 lines in a single tool call.";
 
 fn is_malformed_tool_json_error(err: &anyhow::Error) -> bool {
     let s = err.to_string().to_lowercase();
