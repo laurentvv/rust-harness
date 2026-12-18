@@ -146,13 +146,13 @@ pub(super) fn run(
     }
 }
 
-struct TargetWindow {
-    hwnd: isize,
-    title: String,
-    width: i32,
-    height: i32,
-    left: i32,
-    top: i32,
+pub(crate) struct TargetWindow {
+    pub(crate) hwnd: isize,
+    pub(crate) title: String,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) left: i32,
+    pub(crate) top: i32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -163,7 +163,7 @@ enum Button {
 
 /// Finds a visible top-level window whose title contains `needle`
 /// (case-insensitive). Prefers windows that are not rust-harness itself.
-fn find_window(needle: Option<&str>) -> Result<TargetWindow> {
+pub(crate) fn find_window(needle: Option<&str>) -> Result<TargetWindow> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -249,7 +249,7 @@ fn find_window(needle: Option<&str>) -> Result<TargetWindow> {
 /// Brings `hwnd` to the foreground. `SetForegroundWindow` alone is refused by
 /// the foreground lock when the caller is not the foreground process, so the
 /// classic attach-to-foreground-thread trick is applied first.
-fn focus_hwnd(hwnd: isize) -> Result<()> {
+pub(crate) fn focus_hwnd(hwnd: isize) -> Result<()> {
     unsafe {
         let hwnd = HWND(hwnd as *mut core::ffi::c_void);
         if IsIconic(hwnd).as_bool() {
