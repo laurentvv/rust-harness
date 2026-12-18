@@ -103,6 +103,19 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
 
             ui.add_space(4.0);
 
+            // The last real user message carries the edit/delete/retry controls.
+            let last_user_seq = events_snapshot
+                .iter()
+                .rev()
+                .find(|e| {
+                    matches!(
+                        &e.payload,
+                        EventPayload::UserMessage { hidden: false, text }
+                            if text != "[Request interrupted by user]"
+                    )
+                })
+                .map(|e| e.seq);
+
             for ev in &events_snapshot {
                 ui.push_id(ev.seq, |ui| {
                 match &ev.payload {
@@ -117,7 +130,8 @@ fn show_timeline(ui: &mut egui::Ui, state: &mut UiState) {
                                     .color(Palette::TEXT_MUTED),
                             );
                         } else {
-                            show_user_card(ui, text);
+                            let can_edit = last_user_seq == Some(ev.seq);
+                            show_user_card(ui, state, ev.seq, text, can_edit);
                         }
                         ui.add_space(10.0);
                     }
@@ -676,10 +690,18 @@ fn show_welcome_hero(ui: &mut egui::Ui, state: &UiState) -> (Option<String>, boo
     (chosen, open_dir)
 }
 
-fn show_user_card(ui: &mut egui::Ui, text: &str) {
+fn show_user_card(ui: &mut egui::Ui, state: &mut UiState, seq: i64, text: &str, can_edit: bool) {
+    let editing = state.editing_msg.as_ref().is_some_and(|(s, _)| *s == seq);
     Frame::new()
         .fill(Palette::ACCENT_SOFT)
-        .stroke(Stroke::new(1.0, Palette::ACCENT.gamma_multiply(0.55)))
+        .stroke(Stroke::new(
+            1.0,
+            if editing {
+                Palette::ACCENT
+            } else {
+                Palette::ACCENT.gamma_multiply(0.55)
+            },
+        ))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
@@ -691,9 +713,78 @@ fn show_user_card(ui: &mut egui::Ui, text: &str) {
                         .strong()
                         .color(Palette::ACCENT),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if can_edit {
+                        if ui
+                            .small_button(RichText::new(regular::TRASH).size(11.0))
+                            .on_hover_text("Supprimer ce message et tout ce qui suit")
+                            .clicked()
+                        {
+                            let _ = state.cmd_tx.send(UiCommand::EditLastPrompt { text: None });
+                            state.editing_msg = None;
+                        }
+                        if ui
+                            .small_button(RichText::new(regular::ARROW_CLOCKWISE).size(11.0))
+                            .on_hover_text("Relancer tel quel (retry)")
+                            .clicked()
+                        {
+                            let _ = state.cmd_tx.send(UiCommand::EditLastPrompt {
+                                text: Some(text.to_owned()),
+                            });
+                            state.editing_msg = None;
+                        }
+                        if ui
+                            .small_button(RichText::new(regular::PENCIL_SIMPLE).size(11.0))
+                            .on_hover_text("Editer et relancer (le tour en cours sera interrompu)")
+                            .clicked()
+                        {
+                            state.editing_msg = Some((seq, text.to_owned()));
+                        }
+                    }
+                });
             });
             ui.add_space(2.0);
-            ui.label(RichText::new(text).size(13.5).color(Palette::TEXT_PRIMARY));
+            if editing {
+                let mut draft = state
+                    .editing_msg
+                    .as_ref()
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_default();
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut draft)
+                        .desired_rows(2)
+                        .desired_width(ui.available_width())
+                        .font(egui::TextStyle::Body),
+                );
+                response.request_focus();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let enter =
+                        response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui
+                        .button(RichText::new(format!("{} Relancer", regular::PAPER_PLANE)))
+                        .clicked()
+                        || enter
+                    {
+                        let new_text = draft.trim().to_owned();
+                        if !new_text.is_empty() {
+                            let _ = state.cmd_tx.send(UiCommand::EditLastPrompt {
+                                text: Some(new_text),
+                            });
+                        }
+                        state.editing_msg = None;
+                    }
+                    if ui.button("Supprimer").clicked() {
+                        let _ = state.cmd_tx.send(UiCommand::EditLastPrompt { text: None });
+                        state.editing_msg = None;
+                    }
+                    if ui.button("Annuler").clicked() {
+                        state.editing_msg = None;
+                    }
+                });
+            } else {
+                ui.label(RichText::new(text).size(13.5).color(Palette::TEXT_PRIMARY));
+            }
         });
 }
 
@@ -1067,12 +1158,27 @@ fn show_composer(ui: &mut egui::Ui, state: &mut UiState) {
                 let _ = pill_badge(ui, "PAUSE (F6)", Palette::WARNING, Palette::WARNING_BG);
             }
             if state.queued_steer > 0 {
-                let _ = pill_badge(
-                    ui,
-                    &format!("Steer en attente: {}", state.queued_steer),
-                    Palette::ACCENT,
-                    Palette::ACCENT_SOFT,
-                );
+                if ui
+                    .small_button(
+                        RichText::new(format!(
+                            "{} Forcer le steer ({})",
+                            regular::LIGHTNING,
+                            state.queued_steer
+                        ))
+                        .size(11.0),
+                    )
+                    .on_hover_text("Interrompt le tour en cours et delivre le steer en attente")
+                    .clicked()
+                {
+                    let _ = state.cmd_tx.send(UiCommand::ForceSteer);
+                }
+                if ui
+                    .small_button(RichText::new(format!("{} Oublier", regular::X)).size(11.0))
+                    .on_hover_text("Abandonne les steers et follow-ups en attente")
+                    .clicked()
+                {
+                    let _ = state.cmd_tx.send(UiCommand::ClearSteers);
+                }
             }
             if state.queued_followup > 0 {
                 let _ = pill_badge(

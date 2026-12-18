@@ -582,6 +582,31 @@ impl AgentEngine {
         }
     }
 
+    /// Rewinds the history to just before the last real user message. Returns the
+    /// message's text for a re-run (edit) or None for a pure delete. ZCode-style
+    /// guards: nothing to edit, or the message is not the last real user turn.
+    fn edit_last_user_prompt(&mut self, new_text: Option<&str>) -> Result<Option<String>> {
+        let sid = self.current_session_id();
+        let events = self.store.load_events(&sid)?;
+        let last_user = events
+            .iter()
+            .rev()
+            .find(|e| matches!(&e.payload, EventPayload::UserMessage { hidden: false, .. }))
+            .ok_or_else(|| anyhow::anyhow!("aucun message utilisateur à éditer"))?;
+        let parent = last_user.parent_seq.unwrap_or(0);
+
+        // Everything recorded after the target message belongs to its turn: the
+        // rewind discards it (branch model), matching the edit-and-retry flow.
+        self.store.rewind_to(&sid, parent)?;
+        if let Some(t) = new_text {
+            self.section_tracker
+                .record_initial(&self.prompt_assembly.sections);
+            return Ok(Some(t.to_owned()));
+        }
+        self.emit_full_session_state();
+        Ok(None)
+    }
+
     async fn handle_command(
         &mut self,
         cmd: UiCommand,
@@ -594,6 +619,39 @@ impl AgentEngine {
             }
             UiCommand::Steer { text } => {
                 self.inbox.lock().steer.push_back(text);
+                self.emit_busy_status(false);
+            }
+            UiCommand::EditLastPrompt { text } => {
+                self.cancel_active_turn();
+                self.anomaly_detector.reset_on_user_input();
+                match self.edit_last_user_prompt(text.as_deref()) {
+                    Ok(Some(new_text)) => {
+                        self.run_prompt_with_followups(new_text, cmd_rx).await;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = self.ui_tx.send(AgentUpdate::Toast {
+                            message: format!("Édition impossible : {e}"),
+                            is_error: true,
+                        });
+                        self.emit_full_session_state();
+                    }
+                }
+            }
+            UiCommand::ForceSteer => {
+                let steer = self.inbox.lock().steer.pop_front();
+                if let Some(text) = steer {
+                    self.cancel_active_turn();
+                    self.anomaly_detector.reset_on_user_input();
+                    self.run_prompt_with_followups(text, cmd_rx).await;
+                }
+            }
+            UiCommand::ClearSteers => {
+                {
+                    let mut inbox = self.inbox.lock();
+                    inbox.steer.clear();
+                    inbox.followup.clear();
+                }
                 self.emit_busy_status(false);
             }
             UiCommand::QueueFollowUp { text } => {
