@@ -376,23 +376,28 @@ fn type_text(text: &str) -> Result<usize> {
                 count += 1;
                 continue;
             }
-            let c = ch as u16;
-            for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
-                let inp = INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: Default::default(),
-                            wScan: c,
-                            dwFlags: flags,
-                            time: 0,
-                            dwExtraInfo: Default::default(),
+            // Astral characters (emoji…) encode as UTF-16 surrogate pairs:
+            // casting to u16 would truncate them to lone garbage surrogates.
+            let mut units = [0u16; 2];
+            let n = ch.encode_utf16(&mut units).len();
+            for &c in &units[..n] {
+                for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                    let inp = INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: Default::default(),
+                                wScan: c,
+                                dwFlags: flags,
+                                time: 0,
+                                dwExtraInfo: Default::default(),
+                            },
                         },
-                    },
-                };
-                let sent = SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
-                if sent != 1 {
-                    bail!("SendInput(unicode) failed");
+                    };
+                    let sent = SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
+                    if sent != 1 {
+                        bail!("SendInput(unicode) failed");
+                    }
                 }
             }
             count += 1;
@@ -478,16 +483,28 @@ fn send_combo(spec: &str) -> Result<()> {
         },
     };
     unsafe {
+        // SendInput failures must surface: a swallowed failure makes the agent
+        // believe a key/combo was delivered when the OS dropped it.
+        let send = |vk: u16, up: bool| -> Result<()> {
+            let sent = SendInput(&[make(vk, up)], std::mem::size_of::<INPUT>() as i32);
+            if sent != 1 {
+                bail!(
+                    "SendInput failed for vk 0x{vk:04X} ({})",
+                    if up { "up" } else { "down" }
+                );
+            }
+            Ok(())
+        };
         for &vk in &vks[..vks.len() - 1] {
-            SendInput(&[make(vk, false)], std::mem::size_of::<INPUT>() as i32);
+            send(vk, false)?;
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let last = *vks.last().expect("non-empty");
-        SendInput(&[make(last, false)], std::mem::size_of::<INPUT>() as i32);
+        send(last, false)?;
         std::thread::sleep(std::time::Duration::from_millis(15));
-        SendInput(&[make(last, true)], std::mem::size_of::<INPUT>() as i32);
+        send(last, true)?;
         for &vk in vks[..vks.len() - 1].iter().rev() {
-            SendInput(&[make(vk, true)], std::mem::size_of::<INPUT>() as i32);
+            send(vk, true)?;
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
