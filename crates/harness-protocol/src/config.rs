@@ -352,6 +352,18 @@ impl AppConfig {
 
     /// Clamps/sanitizes invalid or out-of-range configuration values loaded from disk or overrides.
     pub fn sanitize(&mut self) {
+        // One-time migration: configs persisted before the ocakd switch point at
+        // `llama-server.exe`, which cannot run with ocakd's arguments.
+        let exe_name = self
+            .llama
+            .executable
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if exe_name.contains("llama-server") {
+            self.llama.executable = LlamaServerConfig::default().executable;
+        }
         if self.llama.host.trim().is_empty() {
             self.llama.host = "127.0.0.1".to_owned();
         } else {

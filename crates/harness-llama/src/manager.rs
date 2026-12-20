@@ -359,7 +359,16 @@ impl LlamaManager {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         loop {
             if self.probe_health(&base_url).await {
-                let props = self.prepare_model(cfg, &base_url, log_tx.as_ref()).await?;
+                // A load failure must not leave the freshly-spawned child
+                // running while the manager reports Error (the /health
+                // deadline path below stops it, so mirror that here).
+                let props = match self.prepare_model(cfg, &base_url, log_tx.as_ref()).await {
+                    Ok(props) => props,
+                    Err(e) => {
+                        self.stop().await;
+                        bail!(e);
+                    }
+                };
                 *self.props.lock() = Some(props.clone());
                 *self.state.lock() = LlamaServerState::Healthy { managed: true };
                 if let Some(tx) = &log_tx {
@@ -426,20 +435,23 @@ impl LlamaManager {
                 if generation.load(Ordering::SeqCst) != watch_generation {
                     return; // stopped or replaced by a newer spawn
                 }
-                let mut guard = child.lock();
-                let Some(managed) = guard.as_mut() else {
-                    return;
-                };
-                match managed.child.try_wait() {
-                    Ok(Some(status)) => {
-                        *child.lock() = None;
-                        *props.lock() = None;
-                        *state.lock() = LlamaServerState::Error(format!("ocakd exited: {status}"));
-                        warn!("managed ocakd exited unexpectedly: {status}");
-                        return;
+                // Probe the child under the lock, then release it BEFORE any
+                // mutation: parking_lot is non-reentrant and re-locking
+                // `child` while `guard` lives would deadlock this task (and
+                // freeze every later stop/restart).
+                let exited = {
+                    let mut guard = child.lock();
+                    match guard.as_mut() {
+                        Some(managed) => managed.child.try_wait().ok().flatten(),
+                        None => return,
                     }
-                    Ok(None) => {}
-                    Err(_) => return,
+                };
+                if let Some(status) = exited {
+                    *child.lock() = None;
+                    *props.lock() = None;
+                    *state.lock() = LlamaServerState::Error(format!("ocakd exited: {status}"));
+                    warn!("managed ocakd exited unexpectedly: {status}");
+                    return;
                 }
             }
         });

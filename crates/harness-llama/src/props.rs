@@ -71,10 +71,11 @@ pub fn parse_models_json(val: &Value, expected_id: Option<&str>) -> Result<Llama
     }
 
     let props = match expected_id {
+        // Per-entry id filter: the catalog may hold several native entries and
+        // the configured model is not guaranteed to come first.
         Some(id) => entries
             .iter()
-            .find_map(from_entry)
-            .filter(|p| p.model_alias == id),
+            .find_map(|e| from_entry(e).filter(|p| p.model_alias == id)),
         None => entries.iter().find_map(from_entry),
     };
     props.with_context(|| "no native-vulkan model matching the request in /v1/models")
@@ -188,6 +189,22 @@ mod tests {
         assert_eq!(props.model_alias, "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS");
 
         assert!(parse_models_json(&catalog(), Some("dflash-Qwen4-35B-A3B-Q8_0")).is_err());
+    }
+
+    #[test]
+    fn picks_native_entry_by_id_among_several() {
+        // Regression: the id filter must scan every native entry, not only the
+        // first one (a models folder can hold several native-vulkan GGUFs).
+        let mut val = catalog();
+        val["data"].as_array_mut().expect("data").insert(
+            0,
+            json!({"id": "Other-Qwen4-Native", "object": "model", "owned_by": "ocak",
+                       "ocak": {"arch": "qwen4exp", "engine": "native-vulkan",
+                                "residency": "cold_catalog", "max_ctx": null}}),
+        );
+        let props =
+            parse_models_json(&val, Some("Qwen4-35B-A3B-Uncensored-AD-IQ4_XS")).expect("props");
+        assert_eq!(props.model_alias, "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS");
     }
 
     #[test]
