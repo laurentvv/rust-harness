@@ -211,13 +211,47 @@ mod win_icon {
         }
     }
 
+    /// Registers an explicit AppUserModelID for this process so the taskbar
+    /// pill keys on it and reads its icon from the exe resource instead of
+    /// snapshotting the icon-less window class at creation time. Cosmetic:
+    /// a shell32 failure just leaves the default grouping behavior.
+    pub fn set_process_aumid() {
+        const AUMID: &[u16] = &[
+            b'r' as u16,
+            b'u' as u16,
+            b's' as u16,
+            b't' as u16,
+            b'-' as u16,
+            b'h' as u16,
+            b'a' as u16,
+            b'r' as u16,
+            b'n' as u16,
+            b'e' as u16,
+            b's' as u16,
+            b's' as u16,
+            b'.' as u16,
+            b'a' as u16,
+            b'p' as u16,
+            b'p' as u16,
+            0,
+        ];
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+        }
+        // SAFETY: AUMID is NUL-terminated and the call only mutates process state.
+        unsafe {
+            SetCurrentProcessExplicitAppUserModelID(AUMID.as_ptr());
+        }
+    }
+
     /// Polls for the main window by exact title and installs the icons
     /// (window + class). Purely cosmetic: any failure just gives up.
     pub fn install_window_icons() {
         std::thread::spawn(move || {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 FindWindowW, GCLP_HICON, GCLP_HICONSM, GetSystemMetrics, ICON_BIG, ICON_SMALL,
-                SM_CXICON, SM_CXSMICON, SendMessageW, SetClassLongPtrW, WM_SETICON,
+                SM_CXICON, SM_CXSMICON, SendMessageW, SetClassLongPtrW, SetWindowTextW, WM_SETICON,
             };
 
             let mut wide: Vec<u16> = WINDOW_TITLE.encode_utf16().collect();
@@ -253,6 +287,22 @@ mod win_icon {
                 SetClassLongPtrW(hwnd, GCLP_HICON, big);
                 SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
             }
+
+            // The Windows 11 taskbar pill snapshots the icon when the window is
+            // created (winit registers the class with a null icon) and ignores
+            // later WM_SETICON updates: nudge it with a same-value WM_SETTEXT,
+            // then re-assert the icons once more in case of first-shot caching.
+            unsafe {
+                SetWindowTextW(hwnd, wide.as_ptr());
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+            unsafe {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big);
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small);
+                SetClassLongPtrW(hwnd, GCLP_HICON, big);
+                SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
+                SetWindowTextW(hwnd, wide.as_ptr());
+            }
         });
     }
 }
@@ -281,6 +331,14 @@ fn main() -> Result<()> {
         "--headless : prompt vide"
     );
     let workspace = dunce::canonicalize(&workspace).unwrap_or(workspace);
+
+    // Give the process an explicit AppUserModelID before any window exists: the
+    // Windows 11 taskbar pill then keys on the AUMID and takes its icon from
+    // the exe resource. Without it the pill snapshots the icon of a freshly
+    // created winit window (class registered with a null icon) and can stay
+    // stuck on the generic default even after later WM_SETICON calls.
+    #[cfg(windows)]
+    win_icon::set_process_aumid();
 
     let mut base_config = AppConfig::load_global().unwrap_or_default();
     if cli.headless.is_none() {
