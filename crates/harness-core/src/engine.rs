@@ -582,6 +582,31 @@ impl AgentEngine {
         }
     }
 
+    /// Rewinds the history to just before the last real user message. Returns the
+    /// message's text for a re-run (edit) or None for a pure delete. ZCode-style
+    /// guards: nothing to edit, or the message is not the last real user turn.
+    fn edit_last_user_prompt(&mut self, new_text: Option<&str>) -> Result<Option<String>> {
+        let sid = self.current_session_id();
+        let events = self.store.load_events(&sid)?;
+        let last_user = events
+            .iter()
+            .rev()
+            .find(|e| matches!(&e.payload, EventPayload::UserMessage { hidden: false, .. }))
+            .ok_or_else(|| anyhow::anyhow!("aucun message utilisateur à éditer"))?;
+        let parent = last_user.parent_seq.unwrap_or(0);
+
+        // Everything recorded after the target message belongs to its turn: the
+        // rewind discards it (branch model), matching the edit-and-retry flow.
+        self.store.rewind_to(&sid, parent)?;
+        if let Some(t) = new_text {
+            self.section_tracker
+                .record_initial(&self.prompt_assembly.sections);
+            return Ok(Some(t.to_owned()));
+        }
+        self.emit_full_session_state();
+        Ok(None)
+    }
+
     async fn handle_command(
         &mut self,
         cmd: UiCommand,
@@ -594,6 +619,39 @@ impl AgentEngine {
             }
             UiCommand::Steer { text } => {
                 self.inbox.lock().steer.push_back(text);
+                self.emit_busy_status(false);
+            }
+            UiCommand::EditLastPrompt { text } => {
+                self.cancel_active_turn();
+                self.anomaly_detector.reset_on_user_input();
+                match self.edit_last_user_prompt(text.as_deref()) {
+                    Ok(Some(new_text)) => {
+                        self.run_prompt_with_followups(new_text, cmd_rx).await;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = self.ui_tx.send(AgentUpdate::Toast {
+                            message: format!("Édition impossible : {e}"),
+                            is_error: true,
+                        });
+                        self.emit_full_session_state();
+                    }
+                }
+            }
+            UiCommand::ForceSteer => {
+                let steer = self.inbox.lock().steer.pop_front();
+                if let Some(text) = steer {
+                    self.cancel_active_turn();
+                    self.anomaly_detector.reset_on_user_input();
+                    self.run_prompt_with_followups(text, cmd_rx).await;
+                }
+            }
+            UiCommand::ClearSteers => {
+                {
+                    let mut inbox = self.inbox.lock();
+                    inbox.steer.clear();
+                    inbox.followup.clear();
+                }
                 self.emit_busy_status(false);
             }
             UiCommand::QueueFollowUp { text } => {
@@ -1239,6 +1297,11 @@ impl AgentEngine {
         let mut truncated_tool_calls = 0u32;
         let mut step_count = 0u32;
         const MAX_STEPS_PER_TURN: u32 = 64;
+        // Automatic mid-turn recoveries after un-recoverable guard failures (see
+        // `RECOVERY_PROMPT`): a fresh generation reads the error + the chunked-write
+        // instruction instead of the turn dying and waiting for the user to re-prompt.
+        let mut turn_recoveries = 0u32;
+        const MAX_TURN_RECOVERIES: u32 = 2;
 
         loop {
             if cancel.is_cancelled() {
@@ -1593,12 +1656,50 @@ impl AgentEngine {
                             // In text mode the model must abandon its `<tool_call>` habit: the
                             // server extracts those from the raw output and 500s on a truncated
                             // block before our client protocol can help.
-                            "<system-reminder>Your previous tool call failed. Reply with ONE tool invocation in EXACTLY this format and nothing else:\n<HARNESS_CALL>{\"name\":\"TOOL\",\"arguments\":{...}}</HARNESS_CALL>\nNever write <tool_call>. Keep the JSON complete and small (one focused call).</system-reminder>"
+                            "<system-reminder>Your previous tool call failed. Reply with ONE tool invocation in EXACTLY this format and nothing else:\n<HARNESS_CALL>{\"name\":\"TOOL\",\"arguments\":{...}}</HARNESS_CALL>\nNever write <tool_call>. Keep the JSON complete and small (one focused call); if it carries file content, write only the first ~150 lines with `write_file`, then extend the file with `edit_file` chunks (~100 lines each).</system-reminder>"
                                 .to_owned()
                         } else {
-                            "<system-reminder>Your previous tool call failed because its JSON arguments were malformed or truncated. Re-issue the tool call with valid JSON (emit one focused tool call at a time if arguments are large).</system-reminder>"
+                            "<system-reminder>Your previous tool call failed: its JSON arguments were malformed or cut by the output token limit. Re-issue a SMALLER call — for file writes, `write_file` only the first ~150 lines, then extend the file with `edit_file` calls (~100 lines each). Never re-emit a large file in one tool call.</system-reminder>"
                                 .to_owned()
                         });
+                        continue;
+                    }
+                    Err(e) if is_malformed_tool_json_error(&e) => {
+                        // Identical-shaped retries failed 3/3: the model keeps re-emitting
+                        // the same oversized call because its reasoning already contains the
+                        // full content. Same-turn nudges cannot fix that - restart the work
+                        // from a fresh generation that reads the failure + the chunked plan.
+                        if turn_recoveries >= MAX_TURN_RECOVERIES {
+                            return Err(e);
+                        }
+                        turn_recoveries += 1;
+                        self.append_and_emit(
+                            &sid,
+                            SurfaceOp::MetadataOnly,
+                            EventPayload::SystemNote {
+                                text: format!(
+                                    "JSON d'outil toujours rejeté après 3 essais — reprise automatique {turn_recoveries}/{MAX_TURN_RECOVERIES} : nouvelle tentative avec plan d'écriture par fragments."
+                                ),
+                                is_error: true,
+                            },
+                        );
+                        self.append_and_emit(
+                            &sid,
+                            SurfaceOp::Append,
+                            EventPayload::UserMessage {
+                                text: RECOVERY_PROMPT.to_owned(),
+                                hidden: false,
+                            },
+                        );
+                        let updated_events = self.store.load_events(&sid)?;
+                        messages = EventStore::derive_messages(
+                            &updated_events,
+                            &self.prompt_assembly.system_prompt,
+                            self.microcompacted
+                                .then_some(self.config.context.keep_recent_tool_results),
+                            self.microcompacted
+                                .then_some(self.config.context.prune_old_reasoning_turns),
+                        );
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -1770,7 +1871,7 @@ impl AgentEngine {
                             ok: false,
                             content: render_tool_result_content(
                                 false,
-                                "Tool call arguments were truncated due to output length limit (`finish_reason == length`). Re-issue the tool call concisely.",
+                                "Tool call arguments were truncated by the output token limit (the JSON string ended mid-content). Do NOT re-emit the whole content in one call: split the work — first `write_file` with only the first ~150 lines, then append the remaining sections with `edit_file` calls of ~100 lines each until done.",
                             ),
                             diff_preview: None,
                             spill_path: None,
@@ -1781,8 +1882,39 @@ impl AgentEngine {
                 }
                 truncated_tool_calls += 1;
                 if truncated_tool_calls >= 4 {
-                    anyhow::bail!(
-                        "Arrêt après 4 appels d'outil tronqués (`finish_reason == length`)."
+                    if turn_recoveries >= MAX_TURN_RECOVERIES {
+                        anyhow::bail!(
+                            "Arrêt après 4 appels d'outil tronqués (`finish_reason == length`)."
+                        );
+                    }
+                    turn_recoveries += 1;
+                    truncated_tool_calls = 0;
+                    self.append_and_emit(
+                        &sid,
+                        SurfaceOp::MetadataOnly,
+                        EventPayload::SystemNote {
+                            text: format!(
+                                "Contenu trop volumineux pour un seul appel d'outil — reprise automatique {turn_recoveries}/{MAX_TURN_RECOVERIES} avec plan d'écriture par fragments."
+                            ),
+                            is_error: true,
+                        },
+                    );
+                    self.append_and_emit(
+                        &sid,
+                        SurfaceOp::Append,
+                        EventPayload::UserMessage {
+                            text: RECOVERY_PROMPT.to_owned(),
+                            hidden: false,
+                        },
+                    );
+                    let updated_events = self.store.load_events(&sid)?;
+                    messages = EventStore::derive_messages(
+                        &updated_events,
+                        &self.prompt_assembly.system_prompt,
+                        self.microcompacted
+                            .then_some(self.config.context.keep_recent_tool_results),
+                        self.microcompacted
+                            .then_some(self.config.context.prune_old_reasoning_turns),
                     );
                 }
                 continue;
@@ -2983,6 +3115,11 @@ fn is_context_length_error(err: &anyhow::Error) -> bool {
         || s.contains("n_ctx")
         || s.contains("maximum context length")
 }
+
+/// Injected as a fresh user message when guard retries are exhausted: the next
+/// generation reads it with the failure already in history and restarts the
+/// work with a chunked plan instead of repeating the same oversized call.
+const RECOVERY_PROMPT: &str = "Your previous attempt failed: one tool call carried more content than fits in a single response, and the identical retries were rejected. Restart that work now with a chunked plan: first `write_file` containing only the first ~150 lines of the target file, then append the remaining sections with `edit_file` calls of ~100 lines each. Never put more than ~150 lines in a single tool call.";
 
 fn is_malformed_tool_json_error(err: &anyhow::Error) -> bool {
     let s = err.to_string().to_lowercase();

@@ -221,12 +221,15 @@ fn capture_png(
         unsafe {
             EnumWindows(Some(enum_cb), (&mut state as *mut EnumState) as LPARAM);
         }
-        // Prefer a window whose title isn't rust-harness itself unless the user explicitly asked for it.
+        // Prefer a window whose title isn't rust-harness itself unless the user explicitly
+        // asked for it; among candidates the largest one is the app's main window
+        // (browsers spawn small helper surfaces under the same title).
         let asks_self = window_title.is_some_and(|t| t.to_lowercase().contains("rust-harness"));
         let chosen = state
             .matches
             .iter()
-            .find(|w| asks_self || !w.title.to_lowercase().contains("rust-harness"))
+            .filter(|w| asks_self || !w.title.to_lowercase().contains("rust-harness"))
+            .max_by_key(|w| (w.rect.right - w.rect.left) * (w.rect.bottom - w.rect.top))
             .or_else(|| state.matches.first())
             .ok_or_else(|| {
                 anyhow::anyhow!(
@@ -277,6 +280,10 @@ fn capture_png(
 
         let mut captured_ok = false;
         if let Some(hwnd) = target_hwnd {
+            // Foreground the app first: PrintWindow reads stubborn windows correctly
+            // only while they are actually presented, and it matches what the user sees.
+            let _ = crate::tools::control_app_win::focus_hwnd(hwnd as isize);
+            std::thread::sleep(std::time::Duration::from_millis(120));
             captured_ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
         }
         if !captured_ok {

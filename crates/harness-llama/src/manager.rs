@@ -34,6 +34,18 @@ pub fn build_server_args(cfg: &LlamaServerConfig) -> Vec<String> {
         "-cram".to_owned(),
         cfg.cache_ram_mib.to_string(),
         "--cache-idle-slots".to_owned(),
+        "--load-mode".to_owned(),
+        if cfg.load_mode.is_empty() {
+            "auto".to_owned()
+        } else {
+            cfg.load_mode.clone()
+        },
+        "--spec-type".to_owned(),
+        if cfg.spec_type.is_empty() {
+            "none".to_owned()
+        } else {
+            cfg.spec_type.clone()
+        },
         "--jinja".to_owned(),
         "--reasoning-format".to_owned(),
         "deepseek".to_owned(),

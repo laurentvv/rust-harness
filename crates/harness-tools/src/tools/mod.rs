@@ -1,3 +1,6 @@
+pub mod control_app;
+#[cfg(windows)]
+pub mod control_app_win;
 pub mod delegate;
 pub mod edit;
 pub mod git;
@@ -175,6 +178,7 @@ pub fn default_tool_registry() -> ToolRegistry {
     reg.register(Arc::new(meta::SessionMetadataTool));
     reg.register(Arc::new(meta::SkillLoadTool));
     reg.register(Arc::new(screenshot::TakeScreenshotTool));
+    reg.register(Arc::new(control_app::ControlAppTool));
     reg.register(Arc::new(delegate::DelegateTaskTool));
     reg
 }

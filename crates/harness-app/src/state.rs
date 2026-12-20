@@ -88,6 +88,8 @@ pub struct UiState {
     pub busy: bool,
     pub paused: bool,
     pub queued_steer: usize,
+    /// Message being edited inline: (event seq, current draft).
+    pub editing_msg: Option<(i64, String)>,
     pub queued_followup: usize,
     pub live_reasoning: String,
     pub live_content: String,
@@ -188,6 +190,7 @@ impl UiState {
             busy: false,
             paused: false,
             queued_steer: 0,
+            editing_msg: None,
             queued_followup: 0,
             live_reasoning: String::new(),
             live_content: String::new(),

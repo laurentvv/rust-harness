@@ -121,6 +121,20 @@ fn detach_private_console() {
 #[cfg(not(windows))]
 fn detach_private_console() {}
 
+/// Decodes the embedded 256px PNG into an egui window icon. Falls back to an
+/// empty icon (eframe's default) if the asset is ever malformed, rather than
+/// blocking app startup over cosmetics.
+fn load_window_icon() -> egui::IconData {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
+    match eframe::icon_data::from_png_bytes(ICON_PNG) {
+        Ok(icon) => icon,
+        Err(e) => {
+            tracing::warn!("window icon decode failed, using default: {e}");
+            egui::IconData::default()
+        }
+    }
+}
+
 fn main() -> Result<()> {
     // Logs go to stderr so that `--headless` keeps stdout for the answer alone.
     tracing_subscriber::fmt()
@@ -230,7 +244,8 @@ fn main() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("rust-harness — Local AI Coding Agent (Qwen4-35B-A3B)")
             .with_inner_size([1480.0, 920.0])
-            .with_min_inner_size([960.0, 620.0]),
+            .with_min_inner_size([960.0, 620.0])
+            .with_icon(load_window_icon()),
         wgpu_options,
         ..Default::default()
     };
