@@ -185,7 +185,7 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                         }
                         if ui
                             .small_button(regular::STOP)
-                            .on_hover_text("Arrêter llama-server")
+                            .on_hover_text("Arrêter ocakd")
                             .clicked()
                         {
                             state.send_cmd(UiCommand::LlamaStop);
@@ -195,7 +195,7 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
 
                 if ui
                     .small_button(regular::GEAR)
-                    .on_hover_text("Configuration llama.cpp / Qwen4")
+                    .on_hover_text("Configuration ocakd / Qwen4")
                     .clicked()
                 {
                     state.settings_draft = state.config.clone();
@@ -421,7 +421,7 @@ fn draw_context_gauge(
         let tip = format!(
             "Contexte ({}): {used} / {max} tokens\nAuto-compact: {}",
             if using_exact {
-                "exact llama.cpp"
+                "exact backend"
             } else {
                 "estimé"
             },

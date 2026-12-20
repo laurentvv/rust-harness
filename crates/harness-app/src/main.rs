@@ -18,7 +18,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "rust-harness",
     version,
-    about = "100% Rust local AI coding agent powered by llama.cpp"
+    about = "100% Rust local AI coding agent powered by Ocak"
 )]
 struct Cli {
     /// Target workspace directory (defaults to current working directory).
