@@ -343,14 +343,24 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                         state.metrics.prompt_tokens, state.metrics.cached_tokens
                     ));
 
-                    draw_context_gauge(
-                        ui,
-                        state.metrics.context_used_tokens,
-                        state.metrics.context_max_tokens.max(1),
-                        state.config.context.auto_compact_enabled,
-                        state.config.context.auto_compact_threshold_pct,
-                        state.metrics.using_exact_prompt_tokens,
-                    );
+                    if state.metrics.context_max_tokens == 0 {
+                        // Model still loading (ocakd reports the served context
+                        // only once resident): nothing to gauge yet — a 0-max
+                        // gauge would clamp to a full red ring.
+                        pill_badge(ui, "chargement…", Palette::TEXT_MUTED, Palette::CARD)
+                            .on_hover_text(
+                                "Modèle en cours de chargement — contexte servi pas encore connu",
+                            );
+                    } else {
+                        draw_context_gauge(
+                            ui,
+                            state.metrics.context_used_tokens,
+                            state.metrics.context_max_tokens,
+                            state.config.context.auto_compact_enabled,
+                            state.config.context.auto_compact_threshold_pct,
+                            state.metrics.using_exact_prompt_tokens,
+                        );
+                    }
                 });
             });
         });
