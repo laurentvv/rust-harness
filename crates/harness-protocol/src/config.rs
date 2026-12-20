@@ -5,19 +5,6 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// VRAM offloading preset for MoE models (such as Qwen4-35B-A3B on 16 GB VRAM).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum VramProfile {
-    /// Let llama-server automatically fit layers/KV cache into device memory (`--fit on`).
-    #[default]
-    FitAuto,
-    /// Keep all Mixture of Experts weights on CPU (`--cpu-moe`), attention/KV on GPU.
-    CpuMoe,
-    /// Keep MoE weights of the first `n_cpu_moe` layers on CPU + optional GPU MoE cache.
-    PartialCpuMoe { n_cpu_moe: u32, moe_cache_mib: u32 },
-}
-
 /// Thinking/reasoning effort level forwarded to Jinja templates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -93,22 +80,26 @@ impl ApprovalMode {
     }
 }
 
-/// Configuration for the local `llama-server.exe` process and inference parameters.
+/// Configuration for the local `ocakd` inference server process and sampling parameters.
+///
+/// Ocak (https://github.com/Mechres/ocak) serves the same GGUF models over an
+/// OpenAI-compatible API with native Vulkan kernels and automatic lossless MTP
+/// speculative decoding (measured ~2x decode vs llama.cpp on Qwen4-35B-A3B).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlamaServerConfig {
     pub executable: PathBuf,
+    /// Reference GGUF of the model to serve. Split models (`-00001-of-000NN`)
+    /// are addressed through the first part; `ocakd` reads every part of the
+    /// split from the folder that contains it.
     pub model_path: PathBuf,
-    /// Optional smaller GGUF draft model for speculative decoding (`--model-draft`).
-    pub draft_model_path: Option<PathBuf>,
     pub host: String,
     pub port: u16,
-    pub vram_profile: VramProfile,
     pub ctx_size: u32,
-    pub cache_type_k: String,
-    pub cache_type_v: String,
-    pub flash_attn: bool,
-    pub cache_ram_mib: u32,
+    /// Seconds of idle before `ocakd` unloads the model and frees the GPU.
+    /// Note: `0` makes ocakd fall back to its own default (120 s), so the app
+    /// passes a very large value to mean "never unload".
+    pub sleep_idle_seconds: u64,
     pub reasoning_effort: ReasoningEffort,
     pub temperature: f32,
     pub top_p: f32,
@@ -122,25 +113,20 @@ pub struct LlamaServerConfig {
 impl Default for LlamaServerConfig {
     fn default() -> Self {
         Self {
-            executable: PathBuf::from(r"C:\llama.cpp\llama-server.exe"),
+            executable: PathBuf::from(r"D:\GIT_EXT\ocak-bin\ocakd.exe"),
             model_path: PathBuf::from(
                 r"D:\Modeles_LLM\Qwen4-35B-A3B-Uncensored\Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf",
             ),
-            draft_model_path: None,
             host: "127.0.0.1".to_owned(),
             port: 9931,
-            vram_profile: VramProfile::FitAuto,
             ctx_size: 32_768,
-            cache_type_k: "q8_0".to_owned(),
-            cache_type_v: "q8_0".to_owned(),
-            flash_attn: true,
-            cache_ram_mib: 4_096,
+            sleep_idle_seconds: 0,
             reasoning_effort: ReasoningEffort::Medium,
             temperature: 0.6,
             top_p: 0.95,
             top_k: 20,
             min_p: 0.0,
-            max_output_tokens: 8_192,
+            max_output_tokens: 16_384,
             auto_start: true,
             tool_call_mode: ToolCallMode::Auto,
         }
@@ -366,6 +352,18 @@ impl AppConfig {
 
     /// Clamps/sanitizes invalid or out-of-range configuration values loaded from disk or overrides.
     pub fn sanitize(&mut self) {
+        // One-time migration: configs persisted before the ocakd switch point at
+        // `llama-server.exe`, which cannot run with ocakd's arguments.
+        let exe_name = self
+            .llama
+            .executable
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if exe_name.contains("llama-server") {
+            self.llama.executable = LlamaServerConfig::default().executable;
+        }
         if self.llama.host.trim().is_empty() {
             self.llama.host = "127.0.0.1".to_owned();
         } else {

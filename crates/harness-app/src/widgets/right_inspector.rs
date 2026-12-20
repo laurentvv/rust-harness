@@ -204,8 +204,7 @@ fn show_context_tab(ui: &mut egui::Ui, state: &mut UiState) {
             ui.label(RichText::new("Répartition des tokens").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if state.metrics.using_exact_prompt_tokens {
-                    let _ =
-                        pill_badge(ui, "exact llama.cpp", Palette::SUCCESS, Palette::SUCCESS_BG);
+                    let _ = pill_badge(ui, "exact backend", Palette::SUCCESS, Palette::SUCCESS_BG);
                 } else {
                     let _ = pill_badge(ui, "estimé", Palette::TEXT_MUTED, Palette::SURFACE);
                 }
@@ -415,7 +414,7 @@ fn show_jobs_logs_tab(ui: &mut egui::Ui, state: &mut UiState) {
     }
 
     ui.separator();
-    ui.label(RichText::new("Console llama-server").strong());
+    ui.label(RichText::new("Console ocakd").strong());
     ScrollArea::vertical()
         .id_salt("llama_logs_scroll")
         .stick_to_bottom(true)

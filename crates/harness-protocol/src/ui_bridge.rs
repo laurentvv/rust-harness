@@ -15,6 +15,16 @@ pub enum UiCommand {
     Steer {
         text: String,
     },
+    /// Edits (Some) or deletes (None) the last real user message: the history
+    /// rewinds to just before it (branch model) and, for an edit, the turn
+    /// re-runs with the new text. A running turn is preempted first.
+    EditLastPrompt {
+        text: Option<String>,
+    },
+    /// Delivers the oldest queued steer immediately (preempts the running turn).
+    ForceSteer,
+    /// Drops every queued steer and follow-up.
+    ClearSteers,
     QueueFollowUp {
         text: String,
     },

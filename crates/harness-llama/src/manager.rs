@@ -1,7 +1,7 @@
 use crate::job::KillOnCloseJob;
 use crate::props::fetch_props;
 use anyhow::{Context, Result, bail};
-use harness_protocol::{LlamaProps, LlamaServerConfig, LlamaServerState, VramProfile};
+use harness_protocol::{LlamaProps, LlamaServerConfig, LlamaServerState};
 use parking_lot::Mutex;
 use reqwest::Client;
 use std::process::Stdio;
@@ -13,76 +13,106 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-/// Builds exact `llama-server.exe` CLI arguments from `LlamaServerConfig`.
+/// Builds exact `ocakd` CLI arguments from `LlamaServerConfig`.
 #[must_use]
 pub fn build_server_args(cfg: &LlamaServerConfig) -> Vec<String> {
-    let mut args = vec![
-        "-m".to_owned(),
-        cfg.model_path.to_string_lossy().into_owned(),
+    let models_dir = cfg
+        .model_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".to_owned());
+    // `--sleep-idle-seconds 0` makes ocakd fall back to its own 120 s default,
+    // which would unload the model mid-session: map 0 ("never") to a huge value.
+    let idle = if cfg.sleep_idle_seconds == 0 {
+        999_999_999
+    } else {
+        cfg.sleep_idle_seconds
+    };
+    vec![
+        "--models-dir".to_owned(),
+        models_dir,
         "--host".to_owned(),
         cfg.host.clone(),
         "--port".to_owned(),
         cfg.port.to_string(),
-        "-c".to_owned(),
+        "--max-ctx".to_owned(),
         cfg.ctx_size.to_string(),
-        "-np".to_owned(),
-        "1".to_owned(),
-        "-ctk".to_owned(),
-        cfg.cache_type_k.clone(),
-        "-ctv".to_owned(),
-        cfg.cache_type_v.clone(),
-        "-cram".to_owned(),
-        cfg.cache_ram_mib.to_string(),
-        "--cache-idle-slots".to_owned(),
-        "--jinja".to_owned(),
-        "--reasoning-format".to_owned(),
-        "deepseek".to_owned(),
-        "--reasoning".to_owned(),
-        "auto".to_owned(),
-        "--reasoning-preserve".to_owned(),
-        "--slots".to_owned(),
-        "--metrics".to_owned(),
-        "--cache-reuse".to_owned(),
-        "256".to_owned(),
-    ];
+        "--sleep-idle-seconds".to_owned(),
+        idle.to_string(),
+    ]
+}
 
-    if let Some(draft) = &cfg.draft_model_path
-        && !draft.as_os_str().is_empty()
-    {
-        args.push("--model-draft".to_owned());
-        args.push(draft.to_string_lossy().into_owned());
-    }
+/// Timeout for `POST /v1/ocak/models/{id}/load`: the route blocks until the
+/// model is fully resident (33 GB split MoE load).
+const LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-    if cfg.flash_attn {
-        args.push("-fa".to_owned());
-        args.push("on".to_owned());
-    } else {
-        args.push("-fa".to_owned());
-        args.push("off".to_owned());
-    }
+impl LlamaManager {
+    /// Makes sure the configured model is resident and returns its props.
+    ///
+    /// Ocakd loads models on demand: the catalog is available as soon as the
+    /// server listens, but `ocak.max_ctx` (and hence a trustworthy `n_ctx`) is
+    /// only populated once the model is loaded. A cold model is loaded through
+    /// the blocking admin route before props are read again.
+    async fn prepare_model(
+        &self,
+        cfg: &LlamaServerConfig,
+        base_url: &str,
+        log_tx: Option<&mpsc::UnboundedSender<String>>,
+    ) -> Result<LlamaProps> {
+        let model_id = cfg.display_model_name();
+        let mut props = self
+            .fetch_props_with_retry(base_url, Some(&model_id))
+            .await?;
 
-    match &cfg.vram_profile {
-        VramProfile::FitAuto => {
-            args.push("--fit".to_owned());
-            args.push("on".to_owned());
-        }
-        VramProfile::CpuMoe => {
-            args.push("--cpu-moe".to_owned());
-        }
-        VramProfile::PartialCpuMoe {
-            n_cpu_moe,
-            moe_cache_mib,
-        } => {
-            args.push("--n-cpu-moe".to_owned());
-            args.push(n_cpu_moe.to_string());
-            if *moe_cache_mib > 0 {
-                args.push("--moe-cache-mib".to_owned());
-                args.push(moe_cache_mib.to_string());
+        if props.n_ctx == 0 {
+            if let Some(tx) = log_tx {
+                let _ = tx.send(format!("[ocak] Loading model {model_id} (cold catalog)..."));
+            }
+            let url = format!("{base_url}/v1/ocak/models/{model_id}/load");
+            // The route blocks until the model is fully resident.
+            let outcome = tokio::time::timeout(LOAD_TIMEOUT, self.http.post(&url).send()).await;
+            match outcome {
+                Ok(Ok(resp)) if resp.status().is_success() => {}
+                Ok(Ok(resp)) => {
+                    let status = resp.status();
+                    let msg = if status == reqwest::StatusCode::NOT_FOUND {
+                        format!(
+                            "ocakd has no model '{model_id}' in its catalog (check models folder vs model_path)"
+                        )
+                    } else {
+                        format!("model load failed: HTTP {status}")
+                    };
+                    *self.state.lock() = LlamaServerState::Error(msg.clone());
+                    bail!(msg);
+                }
+                Ok(Err(e)) => {
+                    let msg = format!("POST {url} failed during load: {e}");
+                    *self.state.lock() = LlamaServerState::Error(msg.clone());
+                    bail!(msg);
+                }
+                Err(_) => {
+                    let msg = format!(
+                        "Timed out after {}s loading model {model_id}",
+                        LOAD_TIMEOUT.as_secs()
+                    );
+                    *self.state.lock() = LlamaServerState::Error(msg.clone());
+                    bail!(msg);
+                }
+            }
+            props = self
+                .fetch_props_with_retry(base_url, Some(&model_id))
+                .await?;
+            if let Some(tx) = log_tx {
+                let _ = tx.send(format!(
+                    "[ocak] Model ready (ctx={}, thinking={})",
+                    props.n_ctx, props.supports_enable_thinking
+                ));
             }
         }
-    }
 
-    args
+        Ok(props)
+    }
 }
 
 struct ManagedChild {
@@ -90,7 +120,7 @@ struct ManagedChild {
     _job: KillOnCloseJob,
 }
 
-/// Manages the lifecycle of `C:\llama.cpp\llama-server.exe` (or attaches to an existing instance).
+/// Manages the lifecycle of an `ocakd` inference server (or attaches to an existing instance).
 pub struct LlamaManager {
     http: Client,
     child: Arc<Mutex<Option<ManagedChild>>>,
@@ -149,7 +179,7 @@ impl LlamaManager {
         resp.status().is_success()
     }
 
-    /// Ensures `llama-server` is running and healthy. Attaches if already live on `host:port`,
+    /// Ensures `ocakd` is running and healthy. Attaches if already live on `host:port`,
     /// otherwise spawns `cfg.executable` bound to a Win32 Job Object. Calls made while another
     /// startup is in progress wait for it instead of killing the loading server.
     pub async fn ensure_started(
@@ -161,13 +191,17 @@ impl LlamaManager {
         self.ensure_started_unlocked(cfg, log_tx).await
     }
 
-    /// Fetches `/props`, tolerating a few transient failures right after the server starts
+    /// Fetches ocakd props, tolerating a few transient failures right after the server starts
     /// listening. A poisoned `LlamaProps::default()` (empty capabilities, wrong `n_ctx`) would
     /// silently disable the reasoning controls and skew every compaction threshold.
-    async fn fetch_props_with_retry(&self, base_url: &str) -> Result<LlamaProps> {
+    async fn fetch_props_with_retry(
+        &self,
+        base_url: &str,
+        expected_id: Option<&str>,
+    ) -> Result<LlamaProps> {
         let mut last_err = None;
         for attempt in 0..4 {
-            match fetch_props(&self.http, base_url).await {
+            match fetch_props(&self.http, base_url, expected_id).await {
                 Ok(props) => return Ok(props),
                 Err(e) => {
                     last_err = Some(e);
@@ -177,7 +211,7 @@ impl LlamaManager {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("/props unreachable")))
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("/v1/models unreachable")))
     }
 
     async fn ensure_started_unlocked(
@@ -188,13 +222,13 @@ impl LlamaManager {
         let base_url = cfg.base_url();
 
         if self.probe_health(&base_url).await {
-            let props = self.fetch_props_with_retry(&base_url).await?;
+            let props = self.prepare_model(cfg, &base_url, log_tx.as_ref()).await?;
             *self.props.lock() = Some(props.clone());
             let managed = self.child.lock().is_some();
             *self.state.lock() = LlamaServerState::Healthy { managed };
             if let Some(tx) = &log_tx {
                 let _ = tx.send(format!(
-                    "[llama] Attached to running llama-server at {base_url} (model: {})",
+                    "[ocak] Attached to running ocakd at {base_url} (model: {})",
                     props.model_alias
                 ));
             }
@@ -202,10 +236,7 @@ impl LlamaManager {
         }
 
         if !cfg.executable.exists() {
-            let msg = format!(
-                "llama-server executable not found: {}",
-                cfg.executable.display()
-            );
+            let msg = format!("ocakd executable not found: {}", cfg.executable.display());
             *self.state.lock() = LlamaServerState::Error(msg.clone());
             bail!(msg);
         }
@@ -225,12 +256,12 @@ impl LlamaManager {
         let args = build_server_args(cfg);
         if let Some(tx) = &log_tx {
             let _ = tx.send(format!(
-                "[llama] Spawning: {} {}",
+                "[ocak] Spawning: {} {}",
                 cfg.executable.display(),
                 args.join(" ")
             ));
         }
-        info!("Spawning llama-server with {} args", args.len());
+        info!("Spawning ocakd with {} args", args.len());
 
         let mut cmd = Command::new(&cfg.executable);
         cmd.args(&args)
@@ -273,7 +304,7 @@ impl LlamaManager {
         if let Some(pid) = child.id()
             && let Err(e) = job.assign_pid(pid)
         {
-            warn!("Failed to assign llama-server PID {pid} to Job Object: {e}");
+            warn!("Failed to assign ocakd PID {pid} to Job Object: {e}");
         }
 
         if let Some(stdout) = child.stdout.take() {
@@ -323,16 +354,26 @@ impl LlamaManager {
         *self.child.lock() = Some(ManagedChild { child, _job: job });
         self.spawn_exit_watcher();
 
-        // Poll /health up to 180s (33 GB split MoE model load).
+        // Poll /health up to 180s (ocakd itself is quick to listen; the model
+        // load happens afterwards through the admin route).
         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         loop {
             if self.probe_health(&base_url).await {
-                let props = self.fetch_props_with_retry(&base_url).await?;
+                // A load failure must not leave the freshly-spawned child
+                // running while the manager reports Error (the /health
+                // deadline path below stops it, so mirror that here).
+                let props = match self.prepare_model(cfg, &base_url, log_tx.as_ref()).await {
+                    Ok(props) => props,
+                    Err(e) => {
+                        self.stop().await;
+                        bail!(e);
+                    }
+                };
                 *self.props.lock() = Some(props.clone());
                 *self.state.lock() = LlamaServerState::Healthy { managed: true };
                 if let Some(tx) = &log_tx {
                     let _ = tx.send(format!(
-                        "[llama] Ready at {base_url} (ctx={}, thinking={})",
+                        "[ocak] Ready at {base_url} (ctx={}, thinking={})",
                         props.n_ctx, props.supports_enable_thinking
                     ));
                 }
@@ -348,18 +389,18 @@ impl LlamaManager {
                 }
             };
             if stopped_externally {
-                bail!("llama-server startup cancelled (stopped externally)");
+                bail!("ocakd startup cancelled (stopped externally)");
             }
             if let Some(status) = exited {
                 *self.child.lock() = None;
-                let msg = format!("llama-server exited early with status {status}");
+                let msg = format!("ocakd exited early with status {status}");
                 *self.state.lock() = LlamaServerState::Error(msg.clone());
                 bail!(msg);
             }
 
             if tokio::time::Instant::now() >= deadline {
                 self.stop().await;
-                let msg = "Timed out waiting 180s for llama-server /health".to_owned();
+                let msg = "Timed out waiting 180s for ocakd /health".to_owned();
                 *self.state.lock() = LlamaServerState::Error(msg.clone());
                 bail!(msg);
             }
@@ -368,7 +409,7 @@ impl LlamaManager {
         }
     }
 
-    /// Stops any managed `llama-server.exe` child process cleanly.
+    /// Stops any managed `ocakd` child process cleanly.
     pub async fn stop(&self) {
         self.start_generation.fetch_add(1, Ordering::SeqCst);
         let managed = self.child.lock().take();
@@ -394,27 +435,29 @@ impl LlamaManager {
                 if generation.load(Ordering::SeqCst) != watch_generation {
                     return; // stopped or replaced by a newer spawn
                 }
-                let mut guard = child.lock();
-                let Some(managed) = guard.as_mut() else {
-                    return;
-                };
-                match managed.child.try_wait() {
-                    Ok(Some(status)) => {
-                        *child.lock() = None;
-                        *props.lock() = None;
-                        *state.lock() =
-                            LlamaServerState::Error(format!("llama-server exited: {status}"));
-                        warn!("managed llama-server exited unexpectedly: {status}");
-                        return;
+                // Probe the child under the lock, then release it BEFORE any
+                // mutation: parking_lot is non-reentrant and re-locking
+                // `child` while `guard` lives would deadlock this task (and
+                // freeze every later stop/restart).
+                let exited = {
+                    let mut guard = child.lock();
+                    match guard.as_mut() {
+                        Some(managed) => managed.child.try_wait().ok().flatten(),
+                        None => return,
                     }
-                    Ok(None) => {}
-                    Err(_) => return,
+                };
+                if let Some(status) = exited {
+                    *child.lock() = None;
+                    *props.lock() = None;
+                    *state.lock() = LlamaServerState::Error(format!("ocakd exited: {status}"));
+                    warn!("managed ocakd exited unexpectedly: {status}");
+                    return;
                 }
             }
         });
     }
 
-    /// Restarts `llama-server.exe` with potentially updated configuration.
+    /// Restarts `ocakd` with potentially updated configuration.
     pub async fn restart(
         &self,
         cfg: &LlamaServerConfig,
@@ -428,7 +471,7 @@ impl LlamaManager {
             // `stop()` has no external process to kill: a plain re-attach would pretend to
             // restart while nothing (new context size, new model…) actually changed.
             bail!(
-                "llama-server at {base_url} is external (not managed by rust-harness); stop it manually or change the configured port before restarting"
+                "ocakd at {base_url} is external (not managed by rust-harness); stop it manually or change the configured port before restarting"
             );
         }
         self.ensure_started_unlocked(cfg, log_tx).await
@@ -440,38 +483,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_args_for_all_vram_profiles() {
+    fn builds_ocakd_args_from_config() {
         let mut cfg = LlamaServerConfig::default();
-        let fit_args = build_server_args(&cfg);
-        assert!(fit_args.windows(2).any(|w| w == ["--fit", "on"]));
-        assert!(fit_args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
-        assert!(fit_args.windows(2).any(|w| w == ["--cache-reuse", "256"]));
-        assert!(fit_args.contains(&"--jinja".to_owned()));
-
-        cfg.vram_profile = VramProfile::CpuMoe;
-        let cpu_args = build_server_args(&cfg);
-        assert!(cpu_args.contains(&"--cpu-moe".to_owned()));
-        assert!(!cpu_args.contains(&"--fit".to_owned()));
-
-        cfg.vram_profile = VramProfile::PartialCpuMoe {
-            n_cpu_moe: 24,
-            moe_cache_mib: 4096,
-        };
-        let partial_args = build_server_args(&cfg);
-        assert!(partial_args.windows(2).any(|w| w == ["--n-cpu-moe", "24"]));
+        let args = build_server_args(&cfg);
+        let models_dir = cfg
+            .model_path
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(args.windows(2).any(|w| w == ["--models-dir", &models_dir]));
+        assert!(args.windows(2).any(|w| w == ["--port", "9931"]));
+        assert!(args.windows(2).any(|w| w == ["--max-ctx", "32768"]));
+        // sleep_idle_seconds == 0 means "never unload": ocakd would fall back to
+        // its 120 s default on a literal 0, so the args must carry a huge value.
         assert!(
-            partial_args
-                .windows(2)
-                .any(|w| w == ["--moe-cache-mib", "4096"])
+            args.windows(2)
+                .any(|w| w == ["--sleep-idle-seconds", "999999999"])
         );
-        assert!(!partial_args.contains(&"--model-draft".to_owned()));
 
-        cfg.draft_model_path = Some(std::path::PathBuf::from(r"D:\Models\draft.gguf"));
-        let draft_args = build_server_args(&cfg);
+        cfg.sleep_idle_seconds = 600;
+        let args = build_server_args(&cfg);
         assert!(
-            draft_args
-                .windows(2)
-                .any(|w| w == ["--model-draft", r"D:\Models\draft.gguf"])
+            args.windows(2)
+                .any(|w| w == ["--sleep-idle-seconds", "600"])
         );
     }
 }

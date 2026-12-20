@@ -178,14 +178,14 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                     _ => {
                         if ui
                             .small_button(regular::ARROW_COUNTER_CLOCKWISE)
-                            .on_hover_text("Redémarrer llama-server")
+                            .on_hover_text("Redémarrer ocakd")
                             .clicked()
                         {
                             state.send_cmd(UiCommand::LlamaRestart);
                         }
                         if ui
                             .small_button(regular::STOP)
-                            .on_hover_text("Arrêter llama-server")
+                            .on_hover_text("Arrêter ocakd")
                             .clicked()
                         {
                             state.send_cmd(UiCommand::LlamaStop);
@@ -195,7 +195,7 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
 
                 if ui
                     .small_button(regular::GEAR)
-                    .on_hover_text("Configuration llama.cpp / Qwen4")
+                    .on_hover_text("Configuration ocakd / Qwen4")
                     .clicked()
                 {
                     state.settings_draft = state.config.clone();
@@ -343,14 +343,24 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                         state.metrics.prompt_tokens, state.metrics.cached_tokens
                     ));
 
-                    draw_context_gauge(
-                        ui,
-                        state.metrics.context_used_tokens,
-                        state.metrics.context_max_tokens.max(1),
-                        state.config.context.auto_compact_enabled,
-                        state.config.context.auto_compact_threshold_pct,
-                        state.metrics.using_exact_prompt_tokens,
-                    );
+                    if state.metrics.context_max_tokens == 0 {
+                        // Model still loading (ocakd reports the served context
+                        // only once resident): nothing to gauge yet — a 0-max
+                        // gauge would clamp to a full red ring.
+                        pill_badge(ui, "chargement…", Palette::TEXT_MUTED, Palette::CARD)
+                            .on_hover_text(
+                                "Modèle en cours de chargement — contexte servi pas encore connu",
+                            );
+                    } else {
+                        draw_context_gauge(
+                            ui,
+                            state.metrics.context_used_tokens,
+                            state.metrics.context_max_tokens,
+                            state.config.context.auto_compact_enabled,
+                            state.config.context.auto_compact_threshold_pct,
+                            state.metrics.using_exact_prompt_tokens,
+                        );
+                    }
                 });
             });
         });
@@ -411,7 +421,7 @@ fn draw_context_gauge(
         let tip = format!(
             "Contexte ({}): {used} / {max} tokens\nAuto-compact: {}",
             if using_exact {
-                "exact llama.cpp"
+                "exact backend"
             } else {
                 "estimé"
             },

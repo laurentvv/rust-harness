@@ -71,4 +71,10 @@ pub struct LlamaMetrics {
     pub microcompact_threshold_pct: u8,
     pub auto_compact_threshold_pct: u8,
     pub using_exact_prompt_tokens: bool,
+    /// Cumulative ocakd counter at the previous status poll, used to derive
+    /// the per-second generation rate from deltas.
+    #[serde(default)]
+    pub prev_tokens_generated_total: u64,
+    #[serde(default)]
+    pub prev_poll_ms: u64,
 }

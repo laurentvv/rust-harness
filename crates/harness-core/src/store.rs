@@ -196,7 +196,18 @@ impl EventStore {
             .optional()?
             .flatten();
         let seq = max_seq.map_or(1, |s| s + 1);
-        let parent_seq = max_seq;
+        let leaf: i64 = tx
+            .query_row(
+                "SELECT active_leaf_seq FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .with_context(|| format!("session {session_id} not found"))?;
+        // Tree model: the new event's parent is the current active leaf, not MAX(seq),
+        // so a rewind (leaf moved back) starts a fresh branch instead of gluing onto a
+        // dead one. Linear histories keep working: their leaf is the max.
+        let parent_seq: Option<i64> = if seq == 1 { None } else { Some(leaf) };
         let event_type = payload_kind(&payload);
         let surface_op_json = serde_json::to_string(&surface_op)?;
         let payload_json = serde_json::to_string(&payload)?;
@@ -262,29 +273,57 @@ impl EventStore {
             .optional()?
             .with_context(|| format!("session {session_id} not found"))?;
 
-        let mut stmt = conn.prepare(
-            "SELECT session_id, seq, parent_seq, timestamp, surface_op_json, payload_json
+        // Walk the parent chain backwards from the active leaf: events abandoned by
+        // a rewind (leaf moved back) are excluded even though their rows remain.
+        let fetch = conn.prepare(
+            "SELECT parent_seq, timestamp, surface_op_json, payload_json
              FROM events
-             WHERE session_id = ?1 AND seq <= ?2
-             ORDER BY seq ASC",
+             WHERE session_id = ?1 AND seq = ?2",
         )?;
-        let rows = stmt.query_map(params![session_id, leaf], |row| {
-            let ts: String = row.get(3)?;
-            let op_json: String = row.get(4)?;
-            let pl_json: String = row.get(5)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                ts,
-                op_json,
-                pl_json,
-            ))
-        })?;
+        let mut chain: Vec<i64> = Vec::new();
+        {
+            let mut cur = Some(leaf);
+            let mut fetch = fetch;
+            // leaf 0 means an empty history (events start at seq 1): stop there.
+            while let Some(s) = cur.filter(|s| *s > 0) {
+                let row = fetch
+                    .query_row(params![session_id, s], |r| {
+                        Ok((
+                            r.get::<_, Option<i64>>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })
+                    .optional()?
+                    .with_context(|| {
+                        format!("broken parent chain: event {s} of session {session_id} missing")
+                    })?;
+                chain.push(s);
+                cur = row.0;
+            }
+        }
+        chain.reverse();
 
+        let mut fetch = conn.prepare(
+            "SELECT parent_seq, timestamp, surface_op_json, payload_json
+             FROM events
+             WHERE session_id = ?1 AND seq = ?2",
+        )?;
         let mut out = Vec::new();
-        for r in rows {
-            let (sid, seq, parent_seq, ts, op_json, pl_json) = r?;
+        for seq in chain {
+            let (sid, parent_seq, ts, op_json, pl_json) = {
+                let (parent_seq, ts, op_json, pl_json) =
+                    fetch.query_row(params![session_id, seq], |r| {
+                        Ok((
+                            r.get::<_, Option<i64>>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?;
+                (session_id.to_owned(), parent_seq, ts, op_json, pl_json)
+            };
             let surface_op: SurfaceOp = serde_json::from_str(&op_json)
                 .with_context(|| format!("corrupt surface_op for event {seq} of session {sid}"))?;
             let payload: EventPayload = serde_json::from_str(&pl_json)
@@ -303,6 +342,45 @@ impl EventStore {
             });
         }
         Ok(out)
+    }
+
+    /// Moves the active leaf to `seq` (0 = empty history). Later events keep their
+    /// rows but fall off the parent chain, so the next `load_events` and the next
+    /// append start a fresh branch from `seq` - the storage half of "edit / delete
+    /// my message".
+    pub fn rewind_to(&self, session_id: &str, seq: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        if seq != 0 {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT seq FROM events WHERE session_id = ?1 AND seq = ?2",
+                    params![session_id, seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                bail!("event {seq} does not exist in session {session_id}");
+            }
+        }
+        conn.execute(
+            "UPDATE sessions SET active_leaf_seq = ?1, updated_at = ?2 WHERE id = ?3",
+            params![seq, Utc::now().to_rfc3339(), session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Seq of the current active leaf.
+    pub fn active_leaf(&self, session_id: &str) -> Result<i64> {
+        let conn = self.conn.lock();
+        let leaf: i64 = conn
+            .query_row(
+                "SELECT active_leaf_seq FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .with_context(|| format!("session {session_id} not found"))?;
+        Ok(leaf)
     }
 
     /// Crash recovery (`ToolCallRecovery` from `deepseek-harness` / `ZCode`):
@@ -1090,6 +1168,65 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
         assert!(store.load_events(&sess.id).unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn rewind_to_and_append_starts_a_fresh_branch() {
+        let ws = std::env::temp_dir().join(format!("rh_store_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let sess = store.create_session(&ws, "Edit test", None).unwrap();
+
+        let mk_user = |t: &str| EventPayload::UserMessage {
+            text: t.to_owned(),
+            hidden: false,
+        };
+        let mk_asst = || EventPayload::AssistantMessage {
+            reasoning: String::new(),
+            content: "ok".to_owned(),
+            tool_calls: Vec::new(),
+            finish_reason: FinishReason::Stop,
+            usage: TokenUsage::default(),
+        };
+        let e1 = store
+            .append_event(&sess.id, SurfaceOp::Append, mk_user("v1 request"))
+            .unwrap();
+        store
+            .append_event(&sess.id, SurfaceOp::Append, mk_asst())
+            .unwrap();
+
+        // Edit the last user message: rewind to its parent, append the edited text.
+        store
+            .rewind_to(&sess.id, e1.parent_seq.unwrap_or(0))
+            .unwrap();
+        store
+            .append_event(&sess.id, SurfaceOp::Append, mk_user("v1 request EDITED"))
+            .unwrap();
+
+        let events = store.load_events(&sess.id).unwrap();
+        let texts: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["v1 request EDITED"]);
+        // The dead branch (old assistant answer) must not leak back in.
+        assert_eq!(events.len(), 1);
+
+        // Delete variant: rewind to the parent and stop - empty history.
+        let leaf = store.active_leaf(&sess.id).unwrap();
+        let parent = store
+            .load_events(&sess.id)
+            .unwrap()
+            .pop()
+            .and_then(|e| e.parent_seq)
+            .unwrap_or(0);
+        store.rewind_to(&sess.id, parent).unwrap();
+        assert!(store.load_events(&sess.id).unwrap().is_empty());
+        assert_eq!(store.active_leaf(&sess.id).unwrap(), parent - leaf + leaf);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

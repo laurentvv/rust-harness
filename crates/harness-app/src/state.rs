@@ -88,6 +88,8 @@ pub struct UiState {
     pub busy: bool,
     pub paused: bool,
     pub queued_steer: usize,
+    /// Message being edited inline: (event seq, current draft).
+    pub editing_msg: Option<(i64, String)>,
     pub queued_followup: usize,
     pub live_reasoning: String,
     pub live_content: String,
@@ -188,6 +190,7 @@ impl UiState {
             busy: false,
             paused: false,
             queued_steer: 0,
+            editing_msg: None,
             queued_followup: 0,
             live_reasoning: String::new(),
             live_content: String::new(),
@@ -843,7 +846,7 @@ fn read_git_status_map(workspace: &Path) -> HashMap<String, String> {
     map
 }
 
-/// Parses `llama-server` stderr prefill progress lines (`prompt processing, n_tokens = 4096, progress = 0.67, t = 76.54 s / 63.85 tokens per second`).
+/// Parses `ocakd` log prefill progress lines (`prompt processing, n_tokens = 4096, progress = 0.67, t = 76.54 s / 63.85 tokens per second`).
 pub fn parse_llama_prefill_line(line: &str) -> Option<(f32, usize, f32)> {
     if !line.contains("prompt processing,") {
         return None;
