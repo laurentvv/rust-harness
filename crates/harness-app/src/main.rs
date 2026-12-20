@@ -94,10 +94,13 @@ impl eframe::App for RustHarnessApp {
     fn on_exit(&mut self) {
         self.state.send_cmd(UiCommand::Shutdown);
         if let Some(handle) = self.engine_handle.take() {
-            let _ = self.runtime.block_on(tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                handle,
-            ));
+            // `tokio::time::timeout` builds its Sleep eagerly and needs the
+            // timer context, which only exists INSIDE `block_on` — passing it
+            // as an argument evaluated on the eframe thread panicked with
+            // "no reactor running" on every close with a live engine.
+            let _ = self.runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(3), handle).await
+            });
         }
     }
 }
