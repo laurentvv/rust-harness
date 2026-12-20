@@ -1,4 +1,4 @@
-//! Local llama.cpp server lifecycle manager, /props & /metrics prober, and streaming SSE client.
+//! Local ocakd inference server lifecycle manager, catalog & status prober, and streaming SSE client.
 
 pub mod client;
 pub mod job;
@@ -13,6 +13,6 @@ pub use client::{
 };
 pub use job::KillOnCloseJob;
 pub use manager::{LlamaManager, build_server_args};
-pub use props::{parse_prometheus_metrics, parse_props_json, parse_slots_json};
+pub use props::{apply_status_metrics, parse_models_json};
 pub use schema_sanitizer::sanitize_schema;
 pub use tooltext::{StreamingTagHoldback, format_tooltext_instructions, parse_text_tool_calls};

@@ -35,7 +35,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "Afficher la répartition des tokens dans l'inspecteur",
     ),
     ("/memory", "Ouvrir l'éditeur MEMORY.md du projet"),
-    ("/llama", "Configurer llama-server / profil VRAM"),
+    ("/llama", "Configurer ocakd / le modele"),
 ];
 
 /// `ui.spinner()` asks for a new frame on every frame. With the CPU software renderer each frame

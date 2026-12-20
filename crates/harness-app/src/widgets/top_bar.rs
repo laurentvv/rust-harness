@@ -178,7 +178,7 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                     _ => {
                         if ui
                             .small_button(regular::ARROW_COUNTER_CLOCKWISE)
-                            .on_hover_text("Redémarrer llama-server")
+                            .on_hover_text("Redémarrer ocakd")
                             .clicked()
                         {
                             state.send_cmd(UiCommand::LlamaRestart);

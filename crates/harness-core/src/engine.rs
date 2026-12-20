@@ -135,7 +135,7 @@ pub struct AgentHandle {
     pub join_handle: tokio::task::JoinHandle<()>,
 }
 
-/// Core agent engine owning the workspace, EventStore, `llama-server`, tools, and loop.
+/// Core agent engine owning the workspace, EventStore, `ocakd`, tools, and loop.
 pub struct AgentEngine {
     workspace: PathBuf,
     config: AppConfig,
@@ -381,7 +381,7 @@ impl AgentEngine {
         }
     }
 
-    /// Main event loop handling UI commands, `llama-server` health/auto-start, and active turns.
+    /// Main event loop handling UI commands, `ocakd` health/auto-start, and active turns.
     pub async fn run(&mut self, mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>) {
         self.emit_full_session_state();
         self.check_project_trust();
@@ -409,7 +409,7 @@ impl AgentEngine {
                     self.refresh_telemetry().await;
                 }
                 maybe_cmd = cmd_rx.recv() => {
-                    // A closed channel means the UI is gone: stop llama-server cleanly instead
+                    // A closed channel means the UI is gone: stop ocakd cleanly instead
                     // of relying on the Job Object to reap it at process exit.
                     let Some(cmd) = maybe_cmd else {
                         self.shutdown_requested = true;
@@ -448,7 +448,7 @@ impl AgentEngine {
                     metrics.server_state = LlamaServerState::Error(e.to_string());
                     let _ = ui_tx.send(AgentUpdate::Metrics(metrics));
                     let _ = ui_tx.send(AgentUpdate::Toast {
-                        message: format!("llama-server: {e}"),
+                        message: format!("ocakd: {e}"),
                         is_error: true,
                     });
                 }
@@ -467,9 +467,13 @@ impl AgentEngine {
         if self.llama.probe_health(&base_url).await {
             if !matches!(current_state, LlamaServerState::Healthy { .. }) {
                 let managed = false;
-                let props = harness_llama::props::fetch_props(self.llama.http(), &base_url)
-                    .await
-                    .ok();
+                let props = harness_llama::props::fetch_props(
+                    self.llama.http(),
+                    &base_url,
+                    Some(&self.config.llama.display_model_name()),
+                )
+                .await
+                .ok();
                 self.last_metrics.server_state = LlamaServerState::Healthy { managed };
                 if let Some(p) = props {
                     self.last_metrics.context_max_tokens = p.n_ctx as usize;
@@ -484,7 +488,7 @@ impl AgentEngine {
             poll_runtime_metrics(self.llama.http(), &base_url, &mut self.last_metrics).await;
         } else if matches!(current_state, LlamaServerState::Healthy { .. }) {
             self.last_metrics.server_state =
-                LlamaServerState::Error("llama-server injoignable (health check KO)".to_owned());
+                LlamaServerState::Error("ocakd injoignable (health check KO)".to_owned());
         } else {
             self.last_metrics.server_state = current_state;
         }
@@ -874,7 +878,7 @@ impl AgentEngine {
                 let ui_tx = self.ui_tx.clone();
                 let mut metrics = self.last_metrics.clone();
                 metrics.server_state = LlamaServerState::Starting {
-                    message: "Redémarrage llama-server...".to_owned(),
+                    message: "Redémarrage ocakd...".to_owned(),
                 };
                 let _ = ui_tx.send(AgentUpdate::Metrics(metrics.clone()));
                 tokio::spawn(async move {
@@ -1271,12 +1275,12 @@ impl AgentEngine {
         );
         self.turn_seq.store(user_ev.seq, Ordering::SeqCst);
 
-        // Ensure llama-server is reachable (or auto-started).
+        // Ensure ocakd is reachable (or auto-started).
         let base_url = self.config.llama.base_url();
         if !self.llama.probe_health(&base_url).await {
             if !self.config.llama.auto_start {
                 anyhow::bail!(
-                    "llama-server injoignable sur {base_url} et démarrage automatique désactivé \
+                    "ocakd injoignable sur {base_url} et démarrage automatique désactivé \
                      (--no-autostart / auto_start = false)"
                 );
             }
@@ -1489,7 +1493,7 @@ impl AgentEngine {
             let mut guard_retries = 0u32;
             let mut overflow_retries = 0u32;
             let mut extra_nudge: Option<String> = None;
-            // Switched on when llama-server keeps rejecting native tool-call JSON: the rest of
+            // Switched on when the backend keeps rejecting native tool-call JSON: the rest of
             // the turn runs on the `<tool_call>` XML text protocol, parsed client-side.
             let mut force_text_fallback = false;
 
@@ -1637,7 +1641,7 @@ impl AgentEngine {
                                 SurfaceOp::MetadataOnly,
                                 EventPayload::GuardTriggered {
                                     guard: "tooltext_fallback".to_owned(),
-                                    detail: "Le protocole natif d'appels d'outil échoue répétitivement; bascule du tour sur le protocole texte <HARNESS_CALL> (invisible pour llama-server, parsé côté client)."
+                                    detail: "Le protocole natif d'appels d'outil échoue répétitivement; bascule du tour sur le protocole texte <HARNESS_CALL> (parsé côté client)."
                                         .to_owned(),
                                 },
                             );
@@ -1648,7 +1652,7 @@ impl AgentEngine {
                             EventPayload::GuardTriggered {
                                 guard: "malformed_tool_json_retry".to_owned(),
                                 detail: format!(
-                                    "JSON d'outil invalide rejeté par llama-server; nouvel essai ({guard_retries}/3)"
+                                    "JSON d'outil invalide rejeté par le backend; nouvel essai ({guard_retries}/3)"
                                 ),
                             },
                         );
@@ -3016,7 +3020,7 @@ impl AgentEngine {
     }
 
     /// Closes dangling tool calls from an interrupted turn, surfacing failures instead of
-    /// silently leaving an invalid surface that llama-server would reject later.
+    /// silently leaving an invalid surface that the backend would reject later.
     fn recover_dangling(&self, session_id: &str) {
         match self.store.recover_dangling_tool_calls(session_id) {
             Ok(n) if n > 0 => {
@@ -3183,7 +3187,7 @@ pub async fn run_headless_prompt(
                     is_error: true,
                 } => eprintln!("{message}"),
                 // Shown with RUST_LOG=debug.
-                AgentUpdate::LlamaLogLine(l) => debug!("[llama-server] {l}"),
+                AgentUpdate::LlamaLogLine(l) => debug!("[ocakd] {l}"),
                 _ => {}
             }
         }
@@ -3209,7 +3213,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    /// One scripted answer of the mock llama-server to a chat completion.
+    /// One scripted answer of the mock inference server to a chat completion.
     #[derive(Clone)]
     enum MockReply {
         /// A complete SSE body; the connection is closed once it has been sent.
@@ -3287,13 +3291,13 @@ mod tests {
                 };
                 if first_line.starts_with("GET /health") {
                     write_http_response(&mut sock, 200, "OK", None, "ok").await;
-                } else if first_line.starts_with("GET /props") {
+                } else if first_line.starts_with("GET /v1/models") {
                     write_http_response(
                         &mut sock,
                         200,
                         "OK",
                         Some("application/json"),
-                        "{\"model_alias\":\"Qwen4-Mock\",\"default_generation_settings\":{\"n_ctx\":32768},\"chat_template\":\"enable_thinking\"}",
+                        "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen4-Mock\",\"object\":\"model\",\"owned_by\":\"ocak\",\"ocak\":{\"arch\":\"qwen4exp\",\"engine\":\"native-vulkan\",\"residency\":\"resident\",\"modalities\":[\"text\"],\"max_ctx\":32768}}]}",
                     )
                     .await;
                 } else if first_line.starts_with("POST /v1/chat/completions") {

@@ -415,7 +415,7 @@ fn show_jobs_logs_tab(ui: &mut egui::Ui, state: &mut UiState) {
     }
 
     ui.separator();
-    ui.label(RichText::new("Console llama-server").strong());
+    ui.label(RichText::new("Console ocakd").strong());
     ScrollArea::vertical()
         .id_salt("llama_logs_scroll")
         .stick_to_bottom(true)
