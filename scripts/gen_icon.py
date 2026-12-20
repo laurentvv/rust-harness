@@ -10,7 +10,7 @@ import struct
 import zlib
 from pathlib import Path
 
-SS = 4          # supersampling factor
+SS = 3          # supersampling factor (768 divides 256/64/48/32/16 exactly)
 BASE = 256      # final base size
 BIG = BASE * SS
 
@@ -87,7 +87,10 @@ def render2():
             sx = x + 0.5
             acc = [0.0, 0.0, 0.0, 0.0]
             for ox, oy in ((-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)):
-                c = shade((sx + ox) * SS, (sy + oy) * SS)
+                # shade() normalizes by BIG itself: pass supersampled coords as-is
+                # (multiplying by SS made u sweep 0..SS and squeezed the whole
+                # design into the top-left quarter of the canvas).
+                c = shade(sx + ox, sy + oy)
                 for i in range(4):
                     acc[i] += c[i]
             row[x * 4 + 0] = int(round(acc[0] / 4 * 255))
@@ -99,8 +102,10 @@ def render2():
 
 
 def downscale(rows, size):
-    """Area-average downscale from 256 RGBA rows to `size`."""
-    factor = BASE // size
+    """Area-average downscale from `len(rows)` RGBA rows to `size`."""
+    factor = len(rows) // size
+    if factor == 0 or len(rows) % size != 0:
+        raise ValueError(f"cannot downscale {len(rows)} rows to {size}")
     out = []
     for y in range(size):
         row = bytearray(size * 4)
@@ -115,7 +120,7 @@ def downscale(rows, size):
                     g += src[o + 1] * a8
                     b += src[o + 2] * a8
                     a += a8
-            n = factor * factor * 255
+            n = factor * factor
             if a == 0:
                 row[x * 4:x * 4 + 4] = b"\x00\x00\x00\x00"
             else:
@@ -139,7 +144,13 @@ def png_bytes(rows, size):
 
 
 def dib_bytes(rows, size):
-    """32bpp BGRA DIB + 1bpp AND mask, bottom-up (ICO BMP entry)."""
+    """32bpp BGRA DIB + 1bpp AND mask, bottom-up (ICO BMP entry).
+
+    AND-mask convention: a set bit marks a fully transparent pixel. With a
+    32bpp entry the alpha channel carries the real shape, so the mask must be
+    0 wherever the pixel is meant to be visible (an inverted mask makes
+    renderers such as CreateIconFromResourceEx paint the icon blank).
+    """
     xor = bytearray()
     for row in reversed(rows):
         for x in range(size):
@@ -151,7 +162,7 @@ def dib_bytes(rows, size):
         line = bytearray(mask_stride)
         row = rows[y]
         for x in range(size):
-            if row[x * 4 + 3] > 0:
+            if row[x * 4 + 3] == 0:
                 line[x >> 3] |= 0x80 >> (x & 7)
         and_mask += line
     header = struct.pack(
@@ -162,8 +173,9 @@ def dib_bytes(rows, size):
 
 
 def main():
-    out_dir = Path(__file__).resolve().parent
-    print("rendering 1024px supersampled...")
+    out_dir = Path(__file__).resolve().parent.parent / "crates" / "harness-app" / "assets"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"rendering {BIG}px supersampled...")
     rows_ss = render2()                      # 1024x1024 RGBA rows
     rows256 = downscale(rows_ss, 256)
     (out_dir / "icon-256.png").write_bytes(png_bytes(rows256, 256))
