@@ -462,16 +462,18 @@ impl AgentEngine {
         let _ = self.ui_tx.send(AgentUpdate::BackgroundJobs(jobs));
 
         let base_url = self.config.llama.base_url();
+        let is_ocakd = self.config.llama.is_ocakd();
         let current_state = self.llama.state();
         // Probe even when the state says Healthy: a dead server must be reflected instead of
         // freezing stale metrics behind the old short-circuit.
         if self.llama.probe_health(&base_url).await {
             if !matches!(current_state, LlamaServerState::Healthy { .. }) {
                 let managed = false;
-                let props = harness_llama::props::fetch_props(
+                let props = harness_llama::props::fetch_backend_props(
                     self.llama.http(),
                     &base_url,
                     Some(&self.config.llama.display_model_name()),
+                    is_ocakd,
                 )
                 .await
                 .ok();
@@ -486,10 +488,17 @@ impl AgentEngine {
                     self.last_metrics.props = self.llama.props();
                 }
             }
-            poll_runtime_metrics(self.llama.http(), &base_url, &mut self.last_metrics).await;
+            poll_runtime_metrics(
+                self.llama.http(),
+                &base_url,
+                is_ocakd,
+                &mut self.last_metrics,
+            )
+            .await;
         } else if matches!(current_state, LlamaServerState::Healthy { .. }) {
+            let label = if is_ocakd { "ocakd" } else { "llama-server" };
             self.last_metrics.server_state =
-                LlamaServerState::Error("ocakd injoignable (health check KO)".to_owned());
+                LlamaServerState::Error(format!("{label} injoignable (health check KO)"));
         } else {
             self.last_metrics.server_state = current_state;
         }
@@ -537,12 +546,16 @@ impl AgentEngine {
         if let Ok(sessions) = self.store.list_sessions(&self.workspace) {
             if let Some(current) = sessions.iter().find(|s| s.id == sid).cloned() {
                 let events = self.store.load_events(&sid).unwrap_or_default();
+                let (todos, criteria) = extract_latest_session_metadata(&events);
                 let checkpoints = self.store.list_checkpoints(&sid).unwrap_or_default();
                 let _ = self.ui_tx.send(AgentUpdate::SessionLoaded {
                     session: current,
                     events,
                     checkpoints,
                 });
+                let _ = self
+                    .ui_tx
+                    .send(AgentUpdate::TodosUpdated { todos, criteria });
             }
             let _ = self.ui_tx.send(AgentUpdate::SessionsList(sessions));
         }
@@ -2251,7 +2264,7 @@ impl AgentEngine {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+            .map(decode_basic_xml_entities)
         else {
             return ToolOutput::err("delegate_task missing required parameter `title`.");
         };
@@ -2276,11 +2289,13 @@ impl AgentEngine {
                     .collect()
             })
             .unwrap_or_default();
-        let read_only = tc
-            .arguments
-            .get("read_only")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let read_only = match tc.arguments.get("read_only") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) => {
+                matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+            }
+            _ => false,
+        };
         let verify_command = tc
             .arguments
             .get("verify_command")
@@ -3222,6 +3237,48 @@ pub async fn run_headless_prompt(
     let _ = tokio::time::timeout(Duration::from_secs(2), printer).await;
     turn_res?;
     Ok(())
+}
+
+/// Reconstructs the latest `session_metadata` todos and criteria from a session's event history.
+/// Returns empty vectors for a fresh (`/clear`) session so stale tasks never leak across sessions.
+fn extract_latest_session_metadata(
+    events: &[harness_protocol::SessionEvent],
+) -> (Vec<TodoItem>, Vec<CriterionItem>) {
+    for ev in events.iter().rev() {
+        if let EventPayload::AssistantMessage { tool_calls, .. } = &ev.payload {
+            for tc in tool_calls.iter().rev() {
+                if tc.name == "session_metadata" {
+                    let todos = tc
+                        .arguments
+                        .get("todos")
+                        .and_then(|v| serde_json::from_value::<Vec<TodoItem>>(v.clone()).ok())
+                        .unwrap_or_default();
+                    let criteria = tc
+                        .arguments
+                        .get("criteria")
+                        .and_then(|v| serde_json::from_value::<Vec<CriterionItem>>(v.clone()).ok())
+                        .unwrap_or_default();
+                    return (todos, criteria);
+                }
+            }
+        }
+    }
+    (Vec::new(), Vec::new())
+}
+
+/// Decodes basic XML/HTML entities that local models occasionally emit inside tool call strings
+/// (e.g. `Research axum &amp; tokio` -> `Research axum & tokio`).
+fn decode_basic_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
 }
 
 #[cfg(test)]

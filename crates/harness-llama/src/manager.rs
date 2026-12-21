@@ -1,5 +1,5 @@
 use crate::job::KillOnCloseJob;
-use crate::props::fetch_props;
+use crate::props::{fetch_backend_props, fetch_props};
 use anyhow::{Context, Result, bail};
 use harness_protocol::{LlamaProps, LlamaServerConfig, LlamaServerState};
 use parking_lot::Mutex;
@@ -13,33 +13,69 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-/// Builds exact `ocakd` CLI arguments from `LlamaServerConfig`.
+/// Builds CLI arguments for either `ocakd` or `llama-server` depending on `cfg.is_ocakd()`.
 #[must_use]
 pub fn build_server_args(cfg: &LlamaServerConfig) -> Vec<String> {
-    let models_dir = cfg
-        .model_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| ".".to_owned());
-    // `--sleep-idle-seconds 0` makes ocakd fall back to its own 120 s default,
-    // which would unload the model mid-session: map 0 ("never") to a huge value.
-    let idle = if cfg.sleep_idle_seconds == 0 {
-        999_999_999
-    } else {
-        cfg.sleep_idle_seconds
-    };
+    if cfg.is_ocakd() {
+        let models_dir = cfg
+            .model_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".".to_owned());
+        // `--sleep-idle-seconds 0` makes ocakd fall back to its own 120 s default,
+        // which would unload the model mid-session: map 0 ("never") to a huge value.
+        let idle = if cfg.sleep_idle_seconds == 0 {
+            999_999_999
+        } else {
+            cfg.sleep_idle_seconds
+        };
+        return vec![
+            "--models-dir".to_owned(),
+            models_dir,
+            "--host".to_owned(),
+            cfg.host.clone(),
+            "--port".to_owned(),
+            cfg.port.to_string(),
+            "--max-ctx".to_owned(),
+            cfg.ctx_size.to_string(),
+            "--sleep-idle-seconds".to_owned(),
+            idle.to_string(),
+        ];
+    }
+
     vec![
-        "--models-dir".to_owned(),
-        models_dir,
+        "-m".to_owned(),
+        cfg.model_path.to_string_lossy().into_owned(),
         "--host".to_owned(),
         cfg.host.clone(),
         "--port".to_owned(),
         cfg.port.to_string(),
-        "--max-ctx".to_owned(),
+        "-c".to_owned(),
         cfg.ctx_size.to_string(),
-        "--sleep-idle-seconds".to_owned(),
-        idle.to_string(),
+        "-np".to_owned(),
+        "1".to_owned(),
+        "-ctk".to_owned(),
+        "q8_0".to_owned(),
+        "-ctv".to_owned(),
+        "q8_0".to_owned(),
+        "-cram".to_owned(),
+        "4096".to_owned(),
+        "--cache-idle-slots".to_owned(),
+        "--jinja".to_owned(),
+        "--reasoning-format".to_owned(),
+        "deepseek".to_owned(),
+        "--reasoning".to_owned(),
+        "auto".to_owned(),
+        "--reasoning-preserve".to_owned(),
+        "--slots".to_owned(),
+        "--metrics".to_owned(),
+        "-fa".to_owned(),
+        "on".to_owned(),
+        "--fit".to_owned(),
+        "on".to_owned(),
+        "--cache-reuse".to_owned(),
+        "256".to_owned(),
     ]
 }
 
@@ -60,9 +96,12 @@ impl LlamaManager {
         base_url: &str,
         log_tx: Option<&mpsc::UnboundedSender<String>>,
     ) -> Result<LlamaProps> {
+        if !cfg.is_ocakd() {
+            return self.fetch_props_with_retry(base_url, None, false).await;
+        }
         let model_id = cfg.display_model_name();
         let mut props = self
-            .fetch_props_with_retry(base_url, Some(&model_id))
+            .fetch_props_with_retry(base_url, Some(&model_id), true)
             .await?;
 
         if props.n_ctx == 0 {
@@ -101,7 +140,7 @@ impl LlamaManager {
                 }
             }
             props = self
-                .fetch_props_with_retry(base_url, Some(&model_id))
+                .fetch_props_with_retry(base_url, Some(&model_id), true)
                 .await?;
             if let Some(tx) = log_tx {
                 let _ = tx.send(format!(
@@ -198,10 +237,16 @@ impl LlamaManager {
         &self,
         base_url: &str,
         expected_id: Option<&str>,
+        is_ocakd: bool,
     ) -> Result<LlamaProps> {
         let mut last_err = None;
         for attempt in 0..4 {
-            match fetch_props(&self.http, base_url, expected_id).await {
+            let res = if is_ocakd {
+                fetch_props(&self.http, base_url, expected_id).await
+            } else {
+                fetch_backend_props(&self.http, base_url, expected_id, false).await
+            };
+            match res {
                 Ok(props) => return Ok(props),
                 Err(e) => {
                     last_err = Some(e);
@@ -211,7 +256,7 @@ impl LlamaManager {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("/v1/models unreachable")))
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("server props unreachable")))
     }
 
     async fn ensure_started_unlocked(
@@ -254,14 +299,15 @@ impl LlamaManager {
         };
 
         let args = build_server_args(cfg);
+        let backend_tag = if cfg.is_ocakd() { "ocak" } else { "llama" };
         if let Some(tx) = &log_tx {
             let _ = tx.send(format!(
-                "[ocak] Spawning: {} {}",
+                "[{backend_tag}] Spawning: {} {}",
                 cfg.executable.display(),
                 args.join(" ")
             ));
         }
-        info!("Spawning ocakd with {} args", args.len());
+        info!("Spawning {backend_tag} server with {} args", args.len());
 
         let mut cmd = Command::new(&cfg.executable);
         cmd.args(&args)
@@ -483,8 +529,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn builds_llama_server_args_from_default_config() {
+        let cfg = LlamaServerConfig::default();
+        assert!(!cfg.is_ocakd());
+        let args = build_server_args(&cfg);
+        assert!(args.windows(2).any(|w| w == ["--port", "9931"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "32768"]));
+        assert!(args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
+        assert!(args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
+        assert!(args.windows(2).any(|w| w == ["--fit", "on"]));
+        assert!(args.iter().any(|a| a == "--jinja"));
+    }
+
+    #[test]
     fn builds_ocakd_args_from_config() {
-        let mut cfg = LlamaServerConfig::default();
+        let mut cfg = LlamaServerConfig {
+            executable: std::path::PathBuf::from(r"D:\GIT_EXT\ocak\target\release\ocakd.exe"),
+            ..LlamaServerConfig::default()
+        };
+        assert!(cfg.is_ocakd());
         let args = build_server_args(&cfg);
         let models_dir = cfg
             .model_path

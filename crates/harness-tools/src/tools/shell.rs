@@ -234,10 +234,7 @@ impl Tool for ShellTool {
                 .get("command")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("missing required parameter `command`"))?;
-            let background = args
-                .get("background")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let background = parse_bool_arg(args.get("background"));
 
             if background {
                 let id = ctx
@@ -314,6 +311,18 @@ impl Tool for ShellTool {
     }
 }
 
+/// Coerces boolean tool arguments even when a local model emits string booleans (`"True"`, `"true"`, `"1"`).
+fn parse_bool_arg(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+        }
+        Some(Value::Number(n)) => n.as_u64().is_some_and(|u| u != 0),
+        _ => false,
+    }
+}
+
 /// Builds a PowerShell command with scrubbed secret environment variables (from `deepseek-harness`).
 fn build_powershell_command(command: &str, workspace: &std::path::Path) -> Command {
     let mut cmd = Command::new("powershell.exe");
@@ -347,4 +356,23 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
         idx += 1;
     }
     idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_bool_arg_from_bool_string_and_number() {
+        assert!(parse_bool_arg(Some(&json!(true))));
+        assert!(parse_bool_arg(Some(&json!("True"))));
+        assert!(parse_bool_arg(Some(&json!(" true "))));
+        assert!(parse_bool_arg(Some(&json!("1"))));
+        assert!(parse_bool_arg(Some(&json!(1))));
+        assert!(!parse_bool_arg(Some(&json!(false))));
+        assert!(!parse_bool_arg(Some(&json!("False"))));
+        assert!(!parse_bool_arg(Some(&json!("0"))));
+        assert!(!parse_bool_arg(None));
+    }
 }
