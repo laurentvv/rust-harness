@@ -113,7 +113,7 @@ pub struct LlamaServerConfig {
 impl Default for LlamaServerConfig {
     fn default() -> Self {
         Self {
-            executable: PathBuf::from(r"D:\GIT_EXT\ocak-bin\ocakd.exe"),
+            executable: PathBuf::from(r"C:\llama.cpp\llama-server.exe"),
             model_path: PathBuf::from(
                 r"D:\Modeles_LLM\Qwen4-35B-A3B-Uncensored\Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf",
             ),
@@ -155,6 +155,15 @@ impl LlamaServerConfig {
             .map(|s| s.split("-00001-of-").next().unwrap_or(s).to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Qwen4-35B-A3B".to_owned())
+    }
+
+    /// Returns `true` when `executable` points to `ocakd` rather than `llama-server`.
+    #[must_use]
+    pub fn is_ocakd(&self) -> bool {
+        self.executable
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("ocakd"))
     }
 }
 

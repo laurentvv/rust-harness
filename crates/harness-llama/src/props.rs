@@ -10,6 +10,129 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `chat_template_kwargs`.
 pub const REASONING_EFFORT_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
 
+/// Queries `GET /props` on `llama-server` and extracts model & thinking capabilities.
+pub async fn fetch_llama_props(http: &Client, base_url: &str) -> Result<LlamaProps> {
+    let url = format!("{base_url}/props");
+    let resp = http
+        .get(&url)
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+        .with_context(|| format!("GET {url} failed"))?;
+    let val: Value = resp
+        .error_for_status()
+        .context("GET /props returned error status")?
+        .json()
+        .await
+        .context("invalid JSON from /props")?;
+    Ok(parse_props_json(&val))
+}
+
+/// Extracts a clean display name from `model_alias` or full `.gguf` file paths.
+fn clean_model_alias(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let no_ext =
+        if base.len() > 5 && base.as_bytes()[base.len() - 5..].eq_ignore_ascii_case(b".gguf") {
+            &base[..base.len() - 5]
+        } else {
+            base
+        };
+    let cleaned = if let Some((prefix, total)) = no_ext.rsplit_once("-of-")
+        && !total.is_empty()
+        && total.bytes().all(|b| b.is_ascii_digit())
+        && let Some((stem, part)) = prefix.rsplit_once('-')
+        && !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_digit())
+    {
+        stem
+    } else {
+        no_ext
+    };
+    if cleaned.is_empty() {
+        "Qwen4-35B-A3B".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+/// Parses `GET /props` JSON from `llama-server` into [`LlamaProps`].
+#[must_use]
+pub fn parse_props_json(val: &Value) -> LlamaProps {
+    let raw_alias = val
+        .get("model_alias")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            val.get("model_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("Qwen4-35B-A3B");
+    let model_alias = clean_model_alias(raw_alias);
+
+    let n_ctx = val
+        .pointer("/default_generation_settings/n_ctx")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(32_768);
+
+    let mut reasoning_effort_levels: Vec<String> = val
+        .pointer("/chat_template_caps/reasoning_effort_levels")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let chat_template = val
+        .get("chat_template")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let caps_enable_thinking = val
+        .pointer("/chat_template_caps/supports_enable_thinking")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supports_enable_thinking =
+        caps_enable_thinking || chat_template.contains("enable_thinking");
+
+    if reasoning_effort_levels.is_empty() && supports_enable_thinking {
+        let mut inferred = vec!["off".to_owned(), "low".to_owned()];
+        if chat_template.contains("medium") {
+            inferred.push("medium".to_owned());
+        }
+        inferred.push("high".to_owned());
+        if chat_template.contains("xhigh") {
+            inferred.push("xhigh".to_owned());
+        }
+        reasoning_effort_levels = inferred;
+    }
+
+    LlamaProps {
+        model_alias,
+        n_ctx,
+        supports_enable_thinking,
+        reasoning_effort_levels,
+    }
+}
+
+/// Probes either `ocakd` (`GET /v1/models`) or `llama-server` (`GET /props`) depending on
+/// `is_ocakd`, falling back automatically if an external server of the other backend is attached.
+pub async fn fetch_backend_props(
+    http: &Client,
+    base_url: &str,
+    expected_id: Option<&str>,
+    is_ocakd: bool,
+) -> Result<LlamaProps> {
+    if is_ocakd {
+        fetch_props(http, base_url, expected_id).await
+    } else {
+        fetch_llama_props(http, base_url).await
+    }
+}
+
 /// Probes the `ocakd` model catalog (`GET /v1/models`) and builds [`LlamaProps`]
 /// for the requested model.
 ///
@@ -81,28 +204,111 @@ pub fn parse_models_json(val: &Value, expected_id: Option<&str>) -> Result<Llama
     props.with_context(|| "no native-vulkan model matching the request in /v1/models")
 }
 
-/// Polls `GET /v1/ocak/status` and updates live telemetry fields.
-///
-/// Ocakd exposes cumulative counters (`tokens_generated_total`,
-/// `kv_radix_hits_total`, `requests_total`); the per-second rate is derived
-/// from the delta between two polls using the previous values stored on
-/// [`LlamaMetrics`].
-pub async fn poll_runtime_metrics(http: &Client, base_url: &str, metrics: &mut LlamaMetrics) {
-    let Ok(resp) = http
-        .get(format!("{base_url}/v1/ocak/status"))
+/// Polls runtime telemetry for either `ocakd` (`GET /v1/ocak/status`) or `llama-server`
+/// (`GET /slots` + `GET /metrics`).
+pub async fn poll_runtime_metrics(
+    http: &Client,
+    base_url: &str,
+    is_ocakd: bool,
+    metrics: &mut LlamaMetrics,
+) {
+    if is_ocakd {
+        let Ok(resp) = http
+            .get(format!("{base_url}/v1/ocak/status"))
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await
+        else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            return;
+        };
+        apply_status_metrics(&val, metrics);
+        return;
+    }
+
+    if let Ok(resp) = http
+        .get(format!("{base_url}/slots"))
         .timeout(PROBE_TIMEOUT)
         .send()
         .await
-    else {
-        return;
-    };
-    if !resp.status().is_success() {
-        return;
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<Value>().await
+    {
+        let (active_slots, ctx) = parse_slots_json(&val);
+        metrics.active_slots = active_slots;
+        if ctx > 0 {
+            metrics.context_max_tokens = ctx;
+        }
     }
-    let Ok(val) = resp.json::<Value>().await else {
-        return;
+
+    if let Ok(resp) = http
+        .get(format!("{base_url}/metrics"))
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(text) = resp.text().await
+    {
+        let (prompt_tps, gen_tps) = parse_prometheus_metrics(&text);
+        if prompt_tps.is_finite() && prompt_tps > 0.0 {
+            metrics.prompt_tok_s = prompt_tps;
+        }
+        if gen_tps.is_finite() && gen_tps > 0.0 {
+            metrics.gen_tok_s = gen_tps;
+        }
+    }
+}
+
+/// Parses `GET /slots` response from `llama-server`, returning `(active_slots_count, max_n_ctx)`.
+#[must_use]
+pub fn parse_slots_json(val: &Value) -> (u32, usize) {
+    let Some(arr) = val.as_array() else {
+        return (0, 0);
     };
-    apply_status_metrics(&val, metrics);
+    let mut active = 0u32;
+    let mut n_ctx = 0usize;
+    for slot in arr {
+        if slot
+            .get("is_processing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || slot.get("state").and_then(Value::as_u64).unwrap_or(0) != 0
+        {
+            active += 1;
+        }
+        if let Some(c) = slot.get("n_ctx").and_then(Value::as_u64) {
+            n_ctx = n_ctx.max(c as usize);
+        }
+    }
+    (active, n_ctx)
+}
+
+/// Parses Prometheus text format from `llama-server /metrics` for prompt/generation tok/s.
+#[must_use]
+pub fn parse_prometheus_metrics(text: &str) -> (f32, f32) {
+    let mut prompt_tps = 0.0f32;
+    let mut gen_tps = 0.0f32;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(val_str) = trimmed.strip_prefix("llamacpp:prompt_tokens_seconds ") {
+            if let Ok(v) = val_str.trim().parse::<f32>() {
+                prompt_tps = v;
+            }
+        } else if let Some(val_str) = trimmed.strip_prefix("llamacpp:predicted_tokens_seconds ")
+            && let Ok(v) = val_str.trim().parse::<f32>()
+        {
+            gen_tps = v;
+        }
+    }
+    (prompt_tps, gen_tps)
 }
 
 /// Applies an `ocakd` status payload to the telemetry metrics.

@@ -18,7 +18,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "rust-harness",
     version,
-    about = "100% Rust local AI coding agent powered by Ocak"
+    about = "100% Rust local AI coding agent powered by llama.cpp"
 )]
 struct Cli {
     /// Target workspace directory (defaults to current working directory).
@@ -26,10 +26,10 @@ struct Cli {
     /// Run a single prompt headlessly in the terminal without opening the GUI window.
     #[arg(long)]
     headless: Option<String>,
-    /// Override ocakd TCP port (default 9931).
+    /// Override llama-server / ocakd TCP port (default 9931).
     #[arg(long)]
     port: Option<u16>,
-    /// Do not automatically spawn ocakd on startup.
+    /// Do not automatically spawn llama-server / ocakd on startup.
     #[arg(long)]
     no_autostart: bool,
     /// Use the hardware GPU for UI rendering instead of the default CPU software renderer (WARP).
