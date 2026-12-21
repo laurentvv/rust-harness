@@ -3,7 +3,8 @@ use crate::compaction::{
     run_deterministic_emergency_compaction, run_kv_safe_compaction, should_full_compact,
 };
 use crate::guards::{
-    AutoRetryPatterns, MidStreamPreflight, RepetitionLoopGuard, ResultAnomalyDetector,
+    AutoRetryPatterns, MidStreamPreflight, OverthinkGuard, RepetitionLoopGuard,
+    ResultAnomalyDetector,
 };
 use crate::hooks::{AgentHook, HookDecision, build_hooks};
 use crate::memory::MemoryStore;
@@ -1531,6 +1532,7 @@ impl AgentEngine {
                 };
 
                 let mut rep_guard = RepetitionLoopGuard::new();
+                let mut overthink_guard = OverthinkGuard::new();
                 let mut pat_guard = AutoRetryPatterns::default();
                 let mut preflight =
                     MidStreamPreflight::new(self.workspace.clone(), Arc::clone(&self.tracker));
@@ -1546,6 +1548,11 @@ impl AgentEngine {
                     step_cancel,
                     |delta| {
                         if let StreamAction::Abort { reason, guard } = rep_guard.observe(delta) {
+                            return StreamAction::Abort { reason, guard };
+                        }
+                        if let StreamAction::Abort { reason, guard } =
+                            overthink_guard.observe(delta)
+                        {
                             return StreamAction::Abort { reason, guard };
                         }
                         if let StreamAction::Abort { reason, guard } = pat_guard.observe(delta) {
@@ -1739,9 +1746,15 @@ impl AgentEngine {
                     if guard_retries < 2 {
                         guard_retries += 1;
                         retry_seed = Some(100 + u64::from(guard_retries));
-                        extra_nudge = Some(
+                        let is_overthink = res
+                            .abort_guard
+                            .as_ref()
+                            .is_some_and(|(g, _)| g == "overthink_spiral");
+                        extra_nudge = Some(if is_overthink {
+                            "<system-reminder>Your previous reasoning entered an overthinking/backtracking spiral and was aborted. Commit to your best plan and emit your tool call or final answer directly without second-guessing.</system-reminder>".to_owned()
+                        } else {
                             "<system-reminder>Your previous generation entered a repetition or formatting loop and was aborted. Respond concisely without repeating.</system-reminder>".to_owned()
-                        );
+                        });
                         continue;
                     }
                     anyhow::bail!(
@@ -2019,7 +2032,7 @@ impl AgentEngine {
             let read_only = tool.is_read_only(&tc.arguments);
 
             match self
-                .gate_tool_call(sid, tc, read_only, cancel, cmd_rx)
+                .gate_tool_call(sid, tc, tool.as_ref(), cancel, cmd_rx)
                 .await
             {
                 Ok(()) => prepared.push(PreparedCall::Ready {
@@ -2176,10 +2189,11 @@ impl AgentEngine {
         &mut self,
         sid: &str,
         tc: &ToolCallRecord,
-        read_only: bool,
+        tool: &dyn harness_tools::Tool,
         cancel: &CancellationToken,
         cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
     ) -> Result<(), String> {
+        let read_only = tool.is_read_only(&tc.arguments);
         if self.subagent_read_only && !read_only {
             return Err(format!(
                 "Blocked in read-only subagent session: `{}` is mutating.",
@@ -2199,9 +2213,7 @@ impl AgentEngine {
         }
         let needs_approval = !read_only
             && !self.session_allowed_tools.contains(&tc.name)
-            && self.registry.get(&tc.name).is_some_and(|tool| {
-                tool.requires_approval(&tc.arguments, self.config.approval_mode)
-            });
+            && tool.requires_approval(&tc.arguments, self.config.approval_mode);
         if !needs_approval {
             return Ok(());
         }
@@ -2363,7 +2375,7 @@ impl AgentEngine {
             ));
         }
         prompt.push_str(
-            "\nExecute concisely: `write_file` and `edit_file` auto-format `.rs` files with `rustfmt` and report the exact formatted `total lines` — verify EVERY constraint from the instructions (including any line-count limit; filter `f64::is_finite()` on parsed floats), run the required verification once, fix failures directly, and conclude IMMEDIATELY once it passes (no extra ad-hoc shell smoke tests, no leftover temp files). Return ONLY a concise 3-line structured summary (status, modified files + exact line counts, verification output). Do not call `delegate_task`.",
+            "\nExecute concisely: `write_file` and `edit_file` auto-format `.rs` files with `rustfmt` and report the exact formatted `total lines` — verify EVERY constraint from the instructions (including any line-count limit; filter `f64::is_finite()` on parsed floats), run the required verification once, fix failures directly, and conclude IMMEDIATELY once it passes (no extra ad-hoc shell smoke tests, no leftover temp files). For a local web app ALWAYS use web_app (open its loopback URL, inspect, click, screenshot and verify) instead of desktop tools. For native GUI work use computer_use semantic_windows, semantic_find with window_id, semantic_click or semantic_set_value, then verify by reading again. Use background window captures as needed. Never move the pointer, change focus, send global keys, self-approve or use shell to bypass controls. Stop and report denied or unsupported actions. Return only three short lines (status, changes or findings, verification or source URLs). Never include raw output or images. Do not call `delegate_task`.",
         );
 
         let _ = self.store.append_event(
@@ -2382,7 +2394,8 @@ impl AgentEngine {
 
         let base_url = self.config.llama.base_url();
         let client = LlamaClient::new(self.llama.http().clone(), base_url);
-        let tools = self.registry.definitions();
+        let worker = harness_tools::worker_tool_registry(&self.config);
+        let tools = worker.definitions();
         let mut final_summary = String::new();
         let mut steps_used = 0u32;
         let mut failed_reason: Option<String> = None;
@@ -2425,6 +2438,7 @@ impl AgentEngine {
             let props_snapshot = self.last_metrics.props.clone();
             let step_cancel = cancel.child_token();
             let mut rep_guard = RepetitionLoopGuard::new();
+            let mut overthink_guard = OverthinkGuard::new();
             let mut pat_guard = AutoRetryPatterns::default();
             let mut preflight =
                 MidStreamPreflight::new(self.workspace.clone(), Arc::clone(&self.tracker));
@@ -2437,6 +2451,9 @@ impl AgentEngine {
                 step_cancel,
                 |delta| {
                     if let StreamAction::Abort { reason, guard } = rep_guard.observe(delta) {
+                        return StreamAction::Abort { reason, guard };
+                    }
+                    if let StreamAction::Abort { reason, guard } = overthink_guard.observe(delta) {
                         return StreamAction::Abort { reason, guard };
                     }
                     if let StreamAction::Abort { reason, guard } = pat_guard.observe(delta) {
@@ -2508,7 +2525,7 @@ impl AgentEngine {
             );
 
             if tool_records.is_empty() {
-                final_summary = res.content;
+                final_summary = res.content.chars().take(1200).collect();
                 break;
             }
 
@@ -2520,7 +2537,7 @@ impl AgentEngine {
                     "Sous-agent [{title}] · étape {step}/{max_steps} · {}",
                     child_tc.name
                 ))));
-                let Some(tool) = self.registry.get(&child_tc.name).cloned() else {
+                let Some(tool) = worker.get(&child_tc.name).cloned() else {
                     let _ = self.store.append_event(
                         &child_sid,
                         SurfaceOp::Append,
@@ -2540,7 +2557,7 @@ impl AgentEngine {
                     );
                     continue;
                 };
-                let is_ro = tool.is_read_only(&child_tc.arguments);
+
                 // Same policy as the orchestrator: a subagent inherits Plan mode, the project's
                 // PreToolUse/PostToolUse hooks and the fail-closed approval prompt.
                 let blocked = if child_tc.name == "delegate_task" {
@@ -2555,14 +2572,14 @@ impl AgentEngine {
                 let mut out = match blocked {
                     Some(message) => ToolOutput::err(message),
                     None => match self
-                        .gate_tool_call(&child_sid, child_tc, is_ro, cancel, cmd_rx)
+                        .gate_tool_call(&child_sid, child_tc, tool.as_ref(), cancel, cmd_rx)
                         .await
                     {
                         Err(message) => ToolOutput::err(message),
-                        Ok(()) => {
-                            let (_, o, _) = self.run_single_tool(child_tc, &ctx).await;
-                            o
-                        }
+                        Ok(()) => tool
+                            .execute(child_tc.arguments.clone(), &ctx)
+                            .await
+                            .unwrap_or_else(|err| ToolOutput::err(err.to_string())),
                     },
                 };
                 for hook in &self.hooks {
@@ -3654,6 +3671,68 @@ mod tests {
                 HookDecision::Allow
             }
         }
+    }
+
+    #[tokio::test]
+    async fn delegated_search_keeps_raw_results_in_worker_session() {
+        let ws = temp_workspace("worker_search");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await.unwrap();
+            assert!(request.starts_with("GET /search?q=tokio "));
+            write_http_response(
+                &mut socket,
+                200,
+                "OK",
+                Some("application/json"),
+                r#"{"results":["worker-only-evidence"]}"#,
+            )
+            .await;
+        });
+        let call = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"id":"search1","function":{"name":"web_search",
+            "arguments":serde_json::json!({"action":"search","q":"tokio"}).to_string()}
+        }]},"finish_reason":"tool_calls"}]});
+        let port = spawn_mock_llama(vec![
+            DELEGATE_WRITE.replace("create child.txt", "look up tokio"),
+            format!("data: {call}\n\ndata: [DONE]\n\n"),
+            CHILD_DONE.replace(
+                "child done",
+                &format!("short finding{}end-marker", "é".repeat(1300)),
+            ),
+            CHILD_DONE.to_owned(),
+        ])
+        .await;
+        let mut cfg = test_config(port);
+        cfg.web_search_port = Some(gateway);
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut engine = AgentEngine::new(ws.clone(), cfg, ui_tx).unwrap();
+        engine
+            .run_single_turn("delegate research", &mut cmd_rx)
+            .await
+            .unwrap();
+        let child = child_session_results(engine.store(), &ws);
+        assert!(
+            child
+                .iter()
+                .any(|r| r.ok && r.content.contains("worker-only-evidence"))
+        );
+        server.await.unwrap();
+        let events = engine.store().load_events(&engine.session_id()).unwrap();
+        let summary = events
+            .iter()
+            .find_map(|e| match &e.payload {
+                EventPayload::ToolResult(r) if r.tool_name == "delegate_task" => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert!(summary.content.contains("short finding"));
+        assert!(!summary.content.contains("worker-only-evidence"));
+        assert!(!summary.content.contains("end-marker"));
+        assert!(summary.screenshot_path.is_none());
     }
 
     const DELEGATE_WRITE: &str = concat!(

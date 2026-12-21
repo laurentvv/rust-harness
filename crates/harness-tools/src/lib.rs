@@ -19,6 +19,6 @@ pub use readonly_shell::is_readonly_shell_command;
 pub use spill::{SpillOutcome, SpillPolicy};
 pub use tools::{
     BackgroundJobManager, CheckpointSink, MetadataSink, Tool, ToolContext, ToolOutput,
-    ToolRegistry, default_tool_registry,
+    ToolRegistry, default_tool_registry, worker_tool_registry,
 };
 pub use tracker::{FileTracker, canonical_key, resolve_workspace_path, sha256_hex};

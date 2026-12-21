@@ -53,6 +53,8 @@ strsim = "0.11.1"
 flate2 = "1.1.11"
 dunce = "1.0.5"
 regex = "1.13.2"
+rmcp = { version = "=3.16.0", default-features = false, features = ["transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-native-tls"] }
+headless_chrome = "=1.0.22"
 
 # CLI, Config, Serde & Utils
 clap = { version = "4.6.10", features = ["derive"] }

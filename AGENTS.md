@@ -78,6 +78,7 @@ Run the §2 loop (bootstrap → log → sync → re-bootstrap on error). A featu
 > **Previous content kept as-is by `adopt`** - remove what the common block (§1-§6) already covers; keep the specific part (mission, commands, invariants, dated pitfalls).
 
 ## Workspace Rules
+- **Dependency reviews**: Check Rust stable (rustup check), workspace crates (cargo update --dry-run --verbose), and the external computer-use backend agent-desktop (--version vs stable releases) together. Record version and source revision separately. Report available updates without applying them unless requested. After approved upgrades run scripts/check.ps1 and the relevant worker checks in README.md. Preserve background-only input and per-app approvals.
 - **100% Rust** (edition 2024, `rustc 1.100+`). No Node.js, Electron, or GitHub Actions (`.github/workflows/*` is strictly forbidden).
 - **Local Verification**: Always run `.\scripts\check.ps1` (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) after code edits.
 - **egui 0.38 APIs**: `eframe::App` uses `fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame)`. Panels use `egui::Panel::top/bottom/left/right` and `egui::CentralPanel::default()`.
