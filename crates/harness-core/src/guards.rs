@@ -15,6 +15,182 @@ const STEP_BYTES: usize = 256;
 const MIN_DEFLATE_RATIO: f64 = 0.08;
 const MAX_IDENTICAL_TOOL_CALLS: usize = 5;
 const MAX_STUCK_REPEATS: usize = 8;
+const OVERTHINK_MIN_BYTES: usize = 3_072;
+const OVERTHINK_WINDOW_BYTES: usize = 2_048;
+const OVERTHINK_STEP_BYTES: usize = 256;
+const OVERTHINK_MIN_TOTAL_MARKERS: usize = 20;
+const OVERTHINK_MIN_STRONG_MARKERS: usize = 8;
+
+/// Curated 50 hesitation / branch-reopening markers from `vllm-project/llm-compressor`
+/// (`overthink_tokens.json`, arXiv:2606.00206 Table 8 — validated on quantized Qwen MoE models).
+pub const OVERTHINK_MARKERS: [&str; 50] = [
+    " perhaps",
+    " maybe",
+    " wait",
+    " Wait",
+    " actually",
+    " hold",
+    " Hmm",
+    " hmm",
+    " Alternatively",
+    " alternatively",
+    " However",
+    " however",
+    " instead",
+    " Instead",
+    " But",
+    " but",
+    " though",
+    " although",
+    " yet",
+    " rather",
+    " unless",
+    " otherwise",
+    " nonetheless",
+    " nevertheless",
+    " regardless",
+    " still",
+    " anyway",
+    " Or",
+    " or",
+    " either",
+    " whether",
+    " uncertain",
+    " unsure",
+    " possibly",
+    " might",
+    " could",
+    " another",
+    " different",
+    " reconsider",
+    " rethink",
+    " backtrack",
+    " retry",
+    " recheck",
+    " revisit",
+    " doubt",
+    " confused",
+    " wrong",
+    " mistake",
+    " error",
+    " incorrect",
+];
+
+/// High-signal backtracking / self-doubt subset of [`OVERTHINK_MARKERS`] used to prevent
+/// false positives from ordinary technical conjunctions (`or`, `but`, `still`, `could`, `error`).
+const STRONG_OVERTHINK_WORDS: [&str; 25] = [
+    "wait",
+    "Wait",
+    "hmm",
+    "Hmm",
+    "perhaps",
+    "maybe",
+    "actually",
+    "hold",
+    "Alternatively",
+    "alternatively",
+    "reconsider",
+    "rethink",
+    "backtrack",
+    "retry",
+    "recheck",
+    "revisit",
+    "uncertain",
+    "unsure",
+    "doubt",
+    "confused",
+    "wrong",
+    "mistake",
+    "incorrect",
+    "possibly",
+    "anyway",
+];
+
+static OVERTHINK_WORD_SET: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| OVERTHINK_MARKERS.iter().map(|m| m.trim_start()).collect());
+
+static STRONG_OVERTHINK_SET: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| STRONG_OVERTHINK_WORDS.into_iter().collect());
+
+/// Streaming `<think>` overthinking / hesitation-spiral detector.
+///
+/// Monitors only `StreamDelta::Reasoning` (never final answers or tool arguments).
+/// Once reasoning reaches [`OVERTHINK_MIN_BYTES`], every [`OVERTHINK_STEP_BYTES`] it counts
+/// whole-word occurrences of [`OVERTHINK_MARKERS`] in the trailing [`OVERTHINK_WINDOW_BYTES`].
+/// If both total markers (`>= 20`) and high-signal backtracking markers (`>= 8`) trip, it
+/// aborts the stream so the engine can nudge the model to commit to its plan.
+#[derive(Debug)]
+pub struct OverthinkGuard {
+    reasoning_buf: String,
+    next_check: usize,
+}
+
+impl Default for OverthinkGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OverthinkGuard {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            reasoning_buf: String::new(),
+            next_check: OVERTHINK_MIN_BYTES,
+        }
+    }
+
+    pub fn observe(&mut self, delta: &StreamDelta) -> StreamAction {
+        let StreamDelta::Reasoning(s) = delta else {
+            return StreamAction::Continue;
+        };
+        self.reasoning_buf.push_str(s);
+        if self.reasoning_buf.len() < self.next_check {
+            return StreamAction::Continue;
+        }
+        self.next_check = self.reasoning_buf.len() + OVERTHINK_STEP_BYTES;
+
+        let start = floor_char_boundary(
+            &self.reasoning_buf,
+            self.reasoning_buf
+                .len()
+                .saturating_sub(OVERTHINK_WINDOW_BYTES),
+        );
+        let tail = &self.reasoning_buf[start..];
+        let (total, strong) = count_overthink_markers(tail);
+        if total >= OVERTHINK_MIN_TOTAL_MARKERS && strong >= OVERTHINK_MIN_STRONG_MARKERS {
+            return StreamAction::Abort {
+                guard: "overthink_spiral".to_owned(),
+                reason: format!(
+                    "Reasoning stream entered overthinking spiral ({total} hesitation markers, {strong} strong pivots in trailing {OVERTHINK_WINDOW_BYTES}B)"
+                ),
+            };
+        }
+        StreamAction::Continue
+    }
+}
+
+/// Counts `(total_markers, strong_backtrack_markers)` as whole identifiers in `text`.
+///
+/// Splits on characters outside `[A-Za-z0-9_]` so code identifiers like `error_code`,
+/// `retry_count`, or `or_else` are never miscounted as hesitation pivots.
+#[must_use]
+pub fn count_overthink_markers(text: &str) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut strong = 0usize;
+    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if token.is_empty() {
+            continue;
+        }
+        if OVERTHINK_WORD_SET.contains(token) {
+            total += 1;
+            if STRONG_OVERTHINK_SET.contains(token) {
+                strong += 1;
+            }
+        }
+    }
+    (total, strong)
+}
 
 /// Streaming zlib repetition-loop detector (ported from ZCode `repetition-loop.ts`).
 ///
@@ -528,5 +704,40 @@ mod tests {
         );
         let nudge = det.record("grep", &json!({"b": 2, "a": 1}), "hit");
         assert!(nudge.is_some());
+    }
+
+    #[test]
+    fn overthink_guard_catches_reasoning_spiral_and_ignores_code_identifiers() {
+        assert_eq!(OVERTHINK_MARKERS.len(), 50);
+
+        // Code identifiers containing marker substrings must not be counted.
+        let code_prose =
+            "Check error_code, retry_count, or_else, button_id, and holder_ref. ".repeat(80);
+        let (total, strong) = count_overthink_markers(&code_prose);
+        assert_eq!((total, strong), (0, 0));
+
+        // Normal technical reasoning stays well below the spiral threshold.
+        let mut normal_guard = OverthinkGuard::new();
+        let normal = "We read Cargo.toml and verify the crate exports. If the test fails we inspect the error and update the function signature cleanly. ".repeat(30);
+        assert_eq!(
+            normal_guard.observe(&StreamDelta::Reasoning(normal)),
+            StreamAction::Continue
+        );
+
+        // Dense hesitation/backtracking spiral in reasoning aborts.
+        let mut spiral_guard = OverthinkGuard::new();
+        let spiral = "Wait, actually let me rethink that. Hmm, perhaps I was wrong, maybe instead I should backtrack and reconsider. However, I am unsure and confused; let me recheck and revisit this, or alternatively retry another approach. ".repeat(20);
+        let action = spiral_guard.observe(&StreamDelta::Reasoning(spiral.clone()));
+        assert!(
+            matches!(action, StreamAction::Abort { ref guard, .. } if guard == "overthink_spiral"),
+            "expected overthink_spiral abort, got {action:?}"
+        );
+
+        // Content stream is never aborted by OverthinkGuard.
+        let mut content_guard = OverthinkGuard::new();
+        assert_eq!(
+            content_guard.observe(&StreamDelta::Content(spiral)),
+            StreamAction::Continue
+        );
     }
 }

@@ -217,6 +217,10 @@ pub struct ExternalHookConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Optional integrations are global only. Workspaces cannot supply an executable.
+    pub computer_use_executable: Option<PathBuf>,
+    pub web_search_port: Option<u16>,
+    pub context7_enabled: bool,
     pub llama: LlamaServerConfig,
     pub context: ContextConfig,
     pub approval_mode: ApprovalMode,
@@ -235,6 +239,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             llama: LlamaServerConfig::default(),
+            computer_use_executable: None,
+            web_search_port: None,
+            context7_enabled: false,
             context: ContextConfig::default(),
             approval_mode: ApprovalMode::Safe,
             always_on_max_chars: 12_000,

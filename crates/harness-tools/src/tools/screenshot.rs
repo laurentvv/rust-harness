@@ -280,13 +280,11 @@ fn capture_png(
 
         let mut captured_ok = false;
         if let Some(hwnd) = target_hwnd {
-            // Foreground the app first: PrintWindow reads stubborn windows correctly
-            // only while they are actually presented, and it matches what the user sees.
-            let _ = crate::tools::control_app_win::focus_hwnd(hwnd as isize);
-            std::thread::sleep(std::time::Duration::from_millis(120));
+            // A background capture must not take focus or copy an unrelated
+            // foreground window if the target rejects PrintWindow.
             captured_ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
         }
-        if !captured_ok {
+        if target_hwnd.is_none() {
             captured_ok = BitBlt(
                 mem_dc,
                 0,

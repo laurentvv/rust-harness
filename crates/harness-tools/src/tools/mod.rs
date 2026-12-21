@@ -1,9 +1,11 @@
+mod browser;
 pub mod control_app;
 #[cfg(windows)]
 pub mod control_app_win;
 pub mod delegate;
 pub mod edit;
 pub mod git;
+mod integrations;
 pub mod meta;
 pub mod read;
 pub mod screenshot;
@@ -165,6 +167,23 @@ impl ToolRegistry {
 /// Builds the default compact tool registry for local Qwen4-35B-A3B coding sessions.
 #[must_use]
 pub fn default_tool_registry() -> ToolRegistry {
+    let mut reg = common_tools();
+    reg.register(Arc::new(delegate::DelegateTaskTool));
+    reg
+}
+
+/// Each worker owns a fresh MCP session and cannot delegate recursively.
+#[must_use]
+pub fn worker_tool_registry(config: &harness_protocol::AppConfig) -> ToolRegistry {
+    let mut reg = common_tools();
+    reg.register(Arc::new(browser::WebApp::default()));
+    reg.register(Arc::new(screenshot::TakeScreenshotTool));
+    reg.register(Arc::new(control_app::ControlAppTool));
+    integrations::register(&mut reg, config);
+    reg
+}
+
+fn common_tools() -> ToolRegistry {
     let mut reg = ToolRegistry::new();
     reg.register(Arc::new(read::ReadFileTool));
     reg.register(Arc::new(edit::EditFileTool));
@@ -177,9 +196,7 @@ pub fn default_tool_registry() -> ToolRegistry {
     reg.register(Arc::new(git::GitDiffTool));
     reg.register(Arc::new(meta::SessionMetadataTool));
     reg.register(Arc::new(meta::SkillLoadTool));
-    reg.register(Arc::new(screenshot::TakeScreenshotTool));
-    reg.register(Arc::new(control_app::ControlAppTool));
-    reg.register(Arc::new(delegate::DelegateTaskTool));
+
     reg
 }
 

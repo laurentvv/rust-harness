@@ -11,7 +11,8 @@ pub mod store;
 
 pub use engine::{AgentEngine, AgentHandle, PendingApprovalMap};
 pub use guards::{
-    AutoRetryPatterns, MidStreamPreflight, RepetitionLoopGuard, ResultAnomalyDetector,
+    AutoRetryPatterns, MidStreamPreflight, OVERTHINK_MARKERS, OverthinkGuard, RepetitionLoopGuard,
+    ResultAnomalyDetector, count_overthink_markers,
 };
 pub use hooks::{AgentHook, BuiltinHooks, HookDecision};
 pub use memory::{MemoryEntry, MemoryStore};

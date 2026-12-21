@@ -39,7 +39,7 @@ No cloud API keys, no telemetry, no Node.js, no Electron, no Python runtime, and
   - `write_file` & `apply_patch` (`*** Begin Patch` / `*** End Patch`, atomic multi-file pre-validation & sorted locks, atomic checkpoints, in-memory `rustfmt` auto-formatting, exact total line count reporting)
   - `grep` & `glob` (native ripgrep stack: `ignore` + `grep-searcher` + `grep-regex` + `globset`)
   - `shell` (Windows PowerShell 5.1 hardened with `$ErrorActionPreference = 'Continue'`, separate stdout/stderr capture, `NativeCommandError` diagnostics, secret-env sanitization, Win32 Job Objects, `background: true`, UTF-8 `SpillPolicy`, hardened read-only allowlist)
-  - `git_status`, `git_diff`, `session_metadata` (todos & acceptance criteria), `skill_load` (workspace `.rust-harness/skills/` + built-in skills such as `windows-powershell`), `take_screenshot` (native Win32 `PrintWindow`/GDI PNG capture of created apps rendered inline in the chat with click-to-zoom modal), `delegate_task` (orchestrator-to-worker sequential delegation into isolated fresh-context child sessions with one-shot vs. decomposition discipline)
+  - `git_status`, `git_diff`, `session_metadata` (todos & acceptance criteria), `skill_load` (workspace `.rust-harness/skills/` + built-in skills such as `windows-powershell`), `delegate_task` (orchestrator-to-worker sequential delegation into isolated fresh-context child sessions with one-shot vs. decomposition discipline)
   - **Project-Trusted External Hooks**: configurable `pre_tool_use` / `post_tool_use` hooks in `.rust-harness/config.toml` (gated by SHA-256 project trust, with strict timeouts and secret-env scrubbing).
 - **Local Reliability & Safety Guards**:
   - Streaming `flate2` zlib repetition-loop detector
@@ -52,6 +52,28 @@ No cloud API keys, no telemetry, no Node.js, no Electron, no Python runtime, and
   - Automatic `/health`, `/props`, `/slots`, and Prometheus `/metrics` telemetry + selectable VRAM profiles (`--fit on`, `--cpu-moe`, `--n-cpu-moe N --moe-cache-mib M`).
 
 ---
+
+## Worker tools for UI testing and research
+
+The orchestrator uses `delegate_task` even for a single screenshot or lookup. Only workers receive `take_screenshot`, `control_app` and the optional tools below. Each delegation has its own conversation and MCP connections. Keep related actions in one task so element IDs remain valid. Screenshots appear in the child session. The parent receives a status header and up to 1,200 characters of the worker's final answer. The general-purpose shell remains available for development. Tool separation is not an OS sandbox.
+
+For a local website the worker starts the development server and uses `web_app` to launch installed Chrome (Edge fallback) headlessly. It drives the rendered page with browser input events while the host mouse and keyboard remain free. Open a loopback HTTP(S) URL, inspect controls, click by CSS selector or viewport coordinates, type, press keys, wait for a selector, capture a PNG and close. A change of origin requires a new `open`. The browser can still load external resources. Each workspace has a dedicated persistent profile in `browser-profiles/<workspace-hash>` next to the global configuration. Use test accounts only. No personal browser profile is attached. Run `cargo run -p harness-tools --example check_web_app` to test a local fixture, PNG pixels and persisted browser storage.
+
+Set the following top-level keys **before any TOML tables** in the global `%APPDATA%/rust-harness/rust-harness/config/config.toml` and restart the app. Omit a key to disable its integration. Project overrides cannot choose a server.
+
+```toml
+computer_use_executable = '<absolute path to the computer-use checkout>/.venv/Scripts/computer-use.exe'
+web_search_port = 8788
+context7_enabled = true
+```
+
+- **computer_use** starts the installed Windows server with `serve` over stdio in manual approval mode. Run `uv sync` in its checkout first. For background interaction, build [agent-desktop 1.4.1](https://github.com/vercel-labs/agent-desktop/blob/433a9ca3624e44ebdd56827e9b5017fb19803a32/docs/install.md#from-source) with `cargo build --locked --release -p agent-desktop`. Point the server setting `semantic_bin` or `COMPUTER_USE_SEMANTIC_BIN` at the absolute executable path. Verify with `uv run computer-use doctor`. Approve only intended executables with `uv run computer-use apps allow <exe>`.
+  - The worker selects a `window_id` from `semantic_windows`, calls `semantic_find` or `semantic_snapshot` with that ID, then passes the returned `ref_id` as `ref` to `semantic_click`, `semantic_set_value` or `semantic_get`. Use `describe=true` for action schemas. Re-read the UI to confirm the effect. The worker cannot request global input or focus through this tool. Native `control_app` only exposes `tree`. Window captures use PrintWindow without bringing the window forward. Unsupported custom controls, stale captures and access denials must be reported. No physical input fallback.
+  - For a live Windows check, run `cargo build -p harness-tools --examples` then `cargo run -p harness-tools --example check_desktop`. This launches the non-activating `rh-uia-probe.exe` fixture and verifies a background PNG and UIA reads. For an explicit action check, authorize only that fixture in computer-use, run the same command with `-- --actions`, then revoke the temporary approval. The check validates text entry and checkbox state through the target window title.
+- **web_search** calls the separately running Search Gateway on loopback. Start it with `cargo run --release --locked` in the web-search checkout. Use `search` with `q` and `mode` (web, github or crates), then `read` with a public URL. Queries can reach external providers.
+- **context7** connects to [Context7](https://github.com/upstash/context7) over HTTPS using `resolve-library-id` then `query-docs`. Set `CONTEXT7_API_KEY` in the environment if needed. Send only public library questions.
+
+Use `read_only=false` for these integrations. Safe and Auto-Edits request approval, Plan blocks them. The computer-use server keeps its own approval checks even in YOLO. Run `cargo run -p harness-tools --example check_integrations` for a live worker registry check with all three enabled. It reads UI state, captures a small screen region and sends public Rust queries.
 
 ## Workspace Architecture
 
@@ -107,6 +129,12 @@ Open or switch target repositories at any time using any of these methods:
 - **UI Settings (`⚙`)**: Adjust binary/model paths, host/port, context size, KV quantization (`f16` / `q8_0` / `q4_0`), Flash Attention, VRAM profile (`--fit on`, `--cpu-moe`, `--n-cpu-moe + --moe-cache-mib`), sampling, and auto-start.
 
 ---
+
+## Dependency reviews
+
+Review Rust, Cargo packages and the external desktop backend together. Run `rustup check` and `cargo update --dry-run --verbose` from the workspace. Check the configured `agent-desktop.exe --version` against [stable releases](https://github.com/vercel-labs/agent-desktop/releases/latest). Cargo does not track this external executable. The tested build reports 1.4.1 and was compiled from [433a9ca](https://github.com/vercel-labs/agent-desktop/commit/433a9ca3624e44ebdd56827e9b5017fb19803a32), a different revision from the v1.4.1 tag.
+
+Keep monitoring read-only. For approved upgrades run the workspace checks below. For desktop changes also run the computer-use doctor and the worker probe above, keeping the real pointer free. Record the tested version and commit after validation.
 
 ## Build, Run & Local Verification
 

@@ -15,7 +15,7 @@ impl Tool for DelegateTaskTool {
     }
 
     fn description(&self) -> &'static str {
-        "Delegate a self-contained subtask to an isolated child session with a fresh context window. Use ONLY when a request spans >=3 files/modules, bulky read-only exploration, or isolated verification (skip for 1-2 file one-shot tasks)."
+        "Delegate a self-contained subtask to an isolated child session with a fresh context window. Always delegate local web testing (worker web_app with dedicated headless Chrome or Edge), screenshots, UI interaction, web_search and Context7 here with read_only=false, even for small tasks. Also use for multi-module work or bulky exploration."
     }
 
     fn parameters_schema(&self) -> Value {
