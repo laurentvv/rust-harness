@@ -176,16 +176,21 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                         }
                     }
                     _ => {
+                        let backend = if state.config.llama.is_ocakd() {
+                            "ocakd"
+                        } else {
+                            "llama.cpp"
+                        };
                         if ui
                             .small_button(regular::ARROW_COUNTER_CLOCKWISE)
-                            .on_hover_text("Redémarrer ocakd")
+                            .on_hover_text(format!("Redémarrer {backend}"))
                             .clicked()
                         {
                             state.send_cmd(UiCommand::LlamaRestart);
                         }
                         if ui
                             .small_button(regular::STOP)
-                            .on_hover_text("Arrêter ocakd")
+                            .on_hover_text(format!("Arrêter {backend}"))
                             .clicked()
                         {
                             state.send_cmd(UiCommand::LlamaStop);
@@ -193,9 +198,14 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                     }
                 }
 
+                let cfg_backend = if state.config.llama.is_ocakd() {
+                    "ocakd"
+                } else {
+                    "llama.cpp"
+                };
                 if ui
                     .small_button(regular::GEAR)
-                    .on_hover_text("Configuration ocakd / Qwen4")
+                    .on_hover_text(format!("Configuration {cfg_backend} / Qwen4"))
                     .clicked()
                 {
                     state.settings_draft = state.config.clone();

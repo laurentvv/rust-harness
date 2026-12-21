@@ -96,17 +96,27 @@ fn show_command_palette(ctx: &egui::Context, state: &mut UiState) {
         let q = state.palette_query.trim().to_lowercase();
         let mut items: Vec<PaletteItem> = Vec::new();
 
+        let backend = if state.config.llama.is_ocakd() {
+            "ocakd"
+        } else {
+            "llama.cpp"
+        };
+        let start_label = format!("Démarrer {backend}");
+        let restart_label = format!("Redémarrer {backend}");
+        let stop_label = format!("Arrêter {backend}");
+        let cfg_label = format!("Ouvrir Configuration {backend} / Qwen4");
+
         let builtin: Vec<(&str, PaletteAction)> = vec![
             (
-                "Démarrer ocakd",
+                start_label.as_str(),
                 PaletteAction::Command(UiCommand::LlamaStart),
             ),
             (
-                "Redémarrer ocakd",
+                restart_label.as_str(),
                 PaletteAction::Command(UiCommand::LlamaRestart),
             ),
             (
-                "Arrêter ocakd",
+                stop_label.as_str(),
                 PaletteAction::Command(UiCommand::LlamaStop),
             ),
             (
@@ -134,10 +144,7 @@ fn show_command_palette(ctx: &egui::Context, state: &mut UiState) {
                 PaletteAction::Command(UiCommand::StopTurn),
             ),
             ("Ouvrir un répertoire… (Ctrl+O)", PaletteAction::OpenFolder),
-            (
-                "Ouvrir Configuration ocakd / Qwen4",
-                PaletteAction::OpenSettings,
-            ),
+            (cfg_label.as_str(), PaletteAction::OpenSettings),
             ("Lancer boucle autonome /goal...", PaletteAction::OpenGoal),
         ];
 
@@ -239,154 +246,163 @@ fn show_llama_settings_modal(ctx: &egui::Context, state: &mut UiState) {
     let mut save_and_close = false;
     let mut save_and_restart = false;
 
-    egui::Window::new(format!("{} Configuration ocakd & Qwen4", regular::GEAR))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_size([560.0, 570.0])
-        .show(ctx, |ui| {
-            egui::Grid::new("llama_cfg_grid")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label("Binaire ocakd.exe :");
-                    let mut exe_str = state
+    let draft_backend = if state.settings_draft.llama.is_ocakd() {
+        "ocakd"
+    } else {
+        "llama.cpp"
+    };
+    egui::Window::new(format!(
+        "{} Configuration {draft_backend} & Qwen4",
+        regular::GEAR
+    ))
+    .open(&mut open)
+    .collapsible(false)
+    .resizable(true)
+    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+    .default_size([560.0, 570.0])
+    .show(ctx, |ui| {
+        egui::Grid::new("llama_cfg_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Binaire serveur (llama-server / ocakd) :");
+                let mut exe_str = state
+                    .settings_draft
+                    .llama
+                    .executable
+                    .to_string_lossy()
+                    .into_owned();
+                if ui.text_edit_singleline(&mut exe_str).changed() {
+                    state.settings_draft.llama.executable = PathBuf::from(exe_str);
+                }
+                ui.end_row();
+
+                ui.label("Modèle GGUF :");
+                ui.horizontal(|ui| {
+                    let mut model_str = state
                         .settings_draft
                         .llama
-                        .executable
+                        .model_path
                         .to_string_lossy()
                         .into_owned();
-                    if ui.text_edit_singleline(&mut exe_str).changed() {
-                        state.settings_draft.llama.executable = PathBuf::from(exe_str);
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut model_str).desired_width(300.0))
+                        .changed()
+                    {
+                        state.settings_draft.llama.model_path = PathBuf::from(model_str);
                     }
-                    ui.end_row();
-
-                    ui.label("Modèle GGUF :");
-                    ui.horizontal(|ui| {
-                        let mut model_str = state
-                            .settings_draft
-                            .llama
-                            .model_path
-                            .to_string_lossy()
-                            .into_owned();
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut model_str).desired_width(300.0))
-                            .changed()
-                        {
-                            state.settings_draft.llama.model_path = PathBuf::from(model_str);
-                        }
-                        if ui.button("...").clicked() {
-                            state.pick_gguf_model_async();
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Hôte / Port :");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.settings_draft.llama.host)
-                                .desired_width(120.0),
-                        );
-                        ui.add(egui::DragValue::new(&mut state.settings_draft.llama.port));
-                    });
-                    ui.end_row();
-
-                    ui.label("Contexte (--max-ctx) :");
-                    ui.add(egui::Slider::new(
-                        &mut state.settings_draft.llama.ctx_size,
-                        4096..=131_072,
-                    ));
-                    ui.end_row();
-
-                    ui.label("Déchargement auto :");
-                    ui.horizontal(|ui| {
-                        let mut never = state.settings_draft.llama.sleep_idle_seconds == 0;
-                        if ui.checkbox(&mut never, "Jamais (recommandé)").changed() {
-                            state.settings_draft.llama.sleep_idle_seconds =
-                                if never { 0 } else { 600 };
-                        }
-                        if !never {
-                            ui.add(
-                                egui::DragValue::new(
-                                    &mut state.settings_draft.llama.sleep_idle_seconds,
-                                )
-                                .range(30..=86_400)
-                                .suffix(" s d'inactivité"),
-                            );
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Démarrage auto :");
-                    ui.checkbox(
-                        &mut state.settings_draft.llama.auto_start,
-                        "Lancer ocakd au démarrage",
-                    );
-                    ui.end_row();
-
-                    ui.label("Sampling (Temp / Top-P / Top-K) :");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut state.settings_draft.llama.temperature)
-                                .speed(0.02)
-                                .range(0.0..=2.0),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut state.settings_draft.llama.top_p)
-                                .speed(0.01)
-                                .range(0.05..=1.0),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut state.settings_draft.llama.top_k)
-                                .range(0..=200),
-                        );
-                    });
-                    ui.end_row();
-
-                    ui.label("Mode Tool Calls :");
-                    egui::ComboBox::from_id_salt("tool_call_mode_cfg")
-                        .selected_text(format!("{:?}", state.settings_draft.llama.tool_call_mode))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut state.settings_draft.llama.tool_call_mode,
-                                ToolCallMode::Auto,
-                                "Auto (Native + fallback XML)",
-                            );
-                            ui.selectable_value(
-                                &mut state.settings_draft.llama.tool_call_mode,
-                                ToolCallMode::Native,
-                                "Native OpenAI JSON",
-                            );
-                            ui.selectable_value(
-                                &mut state.settings_draft.llama.tool_call_mode,
-                                ToolCallMode::TextFallback,
-                                "TextFallback (<tool_call>)",
-                            );
-                        });
-                    ui.end_row();
-
-                    ui.label("Revue auto /goal :");
-                    ui.checkbox(
-                        &mut state.settings_draft.auto_review_after_goal,
-                        "Lancer /review (session vierge) en fin de /goal",
-                    );
-                    ui.end_row();
+                    if ui.button("...").clicked() {
+                        state.pick_gguf_model_async();
+                    }
                 });
+                ui.end_row();
 
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Sauvegarder").clicked() {
-                    save_and_close = true;
-                }
-                if ui.button("Sauvegarder & Redémarrer ocakd").clicked() {
-                    save_and_restart = true;
-                }
-                if ui.button("Annuler").clicked() {
-                    state.show_settings_modal = false;
-                }
+                ui.label("Hôte / Port :");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.settings_draft.llama.host)
+                            .desired_width(120.0),
+                    );
+                    ui.add(egui::DragValue::new(&mut state.settings_draft.llama.port));
+                });
+                ui.end_row();
+
+                ui.label("Contexte (--max-ctx) :");
+                ui.add(egui::Slider::new(
+                    &mut state.settings_draft.llama.ctx_size,
+                    4096..=131_072,
+                ));
+                ui.end_row();
+
+                ui.label("Déchargement auto :");
+                ui.horizontal(|ui| {
+                    let mut never = state.settings_draft.llama.sleep_idle_seconds == 0;
+                    if ui.checkbox(&mut never, "Jamais (recommandé)").changed() {
+                        state.settings_draft.llama.sleep_idle_seconds = if never { 0 } else { 600 };
+                    }
+                    if !never {
+                        ui.add(
+                            egui::DragValue::new(
+                                &mut state.settings_draft.llama.sleep_idle_seconds,
+                            )
+                            .range(30..=86_400)
+                            .suffix(" s d'inactivité"),
+                        );
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Démarrage auto :");
+                ui.checkbox(
+                    &mut state.settings_draft.llama.auto_start,
+                    format!("Lancer {draft_backend} au démarrage"),
+                );
+                ui.end_row();
+
+                ui.label("Sampling (Temp / Top-P / Top-K) :");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut state.settings_draft.llama.temperature)
+                            .speed(0.02)
+                            .range(0.0..=2.0),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut state.settings_draft.llama.top_p)
+                            .speed(0.01)
+                            .range(0.05..=1.0),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut state.settings_draft.llama.top_k).range(0..=200),
+                    );
+                });
+                ui.end_row();
+
+                ui.label("Mode Tool Calls :");
+                egui::ComboBox::from_id_salt("tool_call_mode_cfg")
+                    .selected_text(format!("{:?}", state.settings_draft.llama.tool_call_mode))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.settings_draft.llama.tool_call_mode,
+                            ToolCallMode::Auto,
+                            "Auto (Native + fallback XML)",
+                        );
+                        ui.selectable_value(
+                            &mut state.settings_draft.llama.tool_call_mode,
+                            ToolCallMode::Native,
+                            "Native OpenAI JSON",
+                        );
+                        ui.selectable_value(
+                            &mut state.settings_draft.llama.tool_call_mode,
+                            ToolCallMode::TextFallback,
+                            "TextFallback (<tool_call>)",
+                        );
+                    });
+                ui.end_row();
+
+                ui.label("Revue auto /goal :");
+                ui.checkbox(
+                    &mut state.settings_draft.auto_review_after_goal,
+                    "Lancer /review (session vierge) en fin de /goal",
+                );
+                ui.end_row();
             });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Sauvegarder").clicked() {
+                save_and_close = true;
+            }
+            if ui
+                .button(format!("Sauvegarder & Redémarrer {draft_backend}"))
+                .clicked()
+            {
+                save_and_restart = true;
+            }
+            if ui.button("Annuler").clicked() {
+                state.show_settings_modal = false;
+            }
         });
+    });
 
     if save_and_close || save_and_restart {
         // Merge only the edited settings so concurrent updates to recent_workspaces / trusted hashes are preserved.

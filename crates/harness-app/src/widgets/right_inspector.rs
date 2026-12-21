@@ -414,7 +414,12 @@ fn show_jobs_logs_tab(ui: &mut egui::Ui, state: &mut UiState) {
     }
 
     ui.separator();
-    ui.label(RichText::new("Console ocakd").strong());
+    let console_title = if state.config.llama.is_ocakd() {
+        "Console ocakd"
+    } else {
+        "Console llama.cpp"
+    };
+    ui.label(RichText::new(console_title).strong());
     ScrollArea::vertical()
         .id_salt("llama_logs_scroll")
         .stick_to_bottom(true)
