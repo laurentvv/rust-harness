@@ -80,7 +80,7 @@ Use `read_only=false` for these integrations. Safe and Auto-Edits request approv
 | Crate | Purpose |
 |---|---|
 | [`crates/harness-protocol`](crates/harness-protocol) | TOML config (`AppConfig`, `LlamaServerConfig`, `VramProfile`, `ContextConfig`), event types, `llama.cpp` telemetry, UI bridge (`UiCommand` / `AgentUpdate`). |
-| [`crates/harness-llama`](crates/harness-llama) | Managed `llama-server.exe` supervisor (Win32 Job Object), `/props` & `/metrics` parsers, incremental SSE client, `chat_template_kwargs` (`enable_thinking` / `reasoning_effort`), JSON schema sanitizer, XML `<tool_call>` fallback. |
+| [`crates/harness-llama`](crates/harness-llama) | Managed `robigusd.exe` / `llama-server.exe` supervisor (Win32 Job Object), `/props` & `/metrics` parsers, incremental SSE client, `chat_template_kwargs` (`enable_thinking` / `reasoning_effort`), JSON schema sanitizer, XML `<tool_call>` fallback. |
 | [`crates/harness-tools`](crates/harness-tools) | Native file, search, patch, Git, PowerShell, and session metadata tools with CAS read-before-edit safety & read-only command classifier. |
 | [`crates/harness-core`](crates/harness-core) | Agent loop, SQLite WAL `EventStore` (branchable sessions, 3-way `/rewind`, crash recovery), KV-safe 2-tier compaction, 2-phase tool scheduler, `/goal` loop, project memory, and streaming guards. |
 | [`crates/harness-app`](crates/harness-app) | Native `rust-harness.exe` desktop UI (`egui` 0.38 `wgpu`) & CLI (`--headless`, `--port`, `--no-autostart`). |
@@ -114,15 +114,14 @@ Open or switch target repositories at any time using any of these methods:
 
 ---
 
-## Default `llama.cpp` Configuration
+## Default Robigus Configuration
 
-- **Binary**: `C:\llama.cpp\llama-server.exe`
-- **Model**: `D:\Modeles_LLM\Qwen4-35B-A3B-Uncensored\Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf`
+- **Binary**: `C:\robigus\robigusd.exe` ([Robigus](https://github.com/laurentvv/robigus)); point `executable` at a `llama-server.exe` to use llama.cpp instead
+- **Model**: `C:\Modeles_LLM\Qwen4-35B-A3B-Uncensored\Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf`
 - **Default Arguments**:
   ```text
-  --host 127.0.0.1 --port 9931 -c 32768 -np 1 -ctk q8_0 -ctv q8_0 -cram 4096
-  --cache-idle-slots --jinja --reasoning-format deepseek --reasoning auto
-  --reasoning-preserve --slots --metrics -fa on --fit on --cache-reuse 256
+  --models-dir <model folder> --host 127.0.0.1 --port 9931 --max-ctx 32768
+  --sleep-idle-seconds 999999999
   ```
 - **Optional speculative decoding**: set a small *Draft GGUF* in `⚙` (adds `--model-draft`).
 - **Auto-review**: optional `/review` fresh-memory session chained at the end of a `/goal` loop (`auto_review_after_goal`, toggle in `⚙` or the `/goal` dialog).

@@ -26,10 +26,10 @@ struct Cli {
     /// Run a single prompt headlessly in the terminal without opening the GUI window.
     #[arg(long)]
     headless: Option<String>,
-    /// Override llama-server / ocakd TCP port (default 9931).
+    /// Override llama-server / robigusd TCP port (default 9931).
     #[arg(long)]
     port: Option<u16>,
-    /// Do not automatically spawn llama-server / ocakd on startup.
+    /// Do not automatically spawn llama-server / robigusd on startup.
     #[arg(long)]
     no_autostart: bool,
     /// Use the hardware GPU for UI rendering instead of the default CPU software renderer (WARP).

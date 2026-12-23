@@ -1,4 +1,4 @@
-//! Local ocakd inference server lifecycle manager, catalog & status prober, and streaming SSE client.
+//! Local robigusd inference server lifecycle manager, catalog & status prober, and streaming SSE client.
 
 pub mod client;
 pub mod job;

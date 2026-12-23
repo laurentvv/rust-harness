@@ -80,9 +80,9 @@ impl ApprovalMode {
     }
 }
 
-/// Configuration for the local `ocakd` inference server process and sampling parameters.
+/// Configuration for the local `robigusd` inference server process and sampling parameters.
 ///
-/// Ocak (https://github.com/Mechres/ocak) serves the same GGUF models over an
+/// Robigus (https://github.com/laurentvv/robigus) serves the same GGUF models over an
 /// OpenAI-compatible API with native Vulkan kernels and automatic lossless MTP
 /// speculative decoding (measured ~2x decode vs llama.cpp on Qwen4-35B-A3B).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,14 +90,14 @@ impl ApprovalMode {
 pub struct LlamaServerConfig {
     pub executable: PathBuf,
     /// Reference GGUF of the model to serve. Split models (`-00001-of-000NN`)
-    /// are addressed through the first part; `ocakd` reads every part of the
+    /// are addressed through the first part; `robigusd` reads every part of the
     /// split from the folder that contains it.
     pub model_path: PathBuf,
     pub host: String,
     pub port: u16,
     pub ctx_size: u32,
-    /// Seconds of idle before `ocakd` unloads the model and frees the GPU.
-    /// Note: `0` makes ocakd fall back to its own default (120 s), so the app
+    /// Seconds of idle before `robigusd` unloads the model and frees the GPU.
+    /// Note: `0` makes robigusd fall back to its own default (120 s), so the app
     /// passes a very large value to mean "never unload".
     pub sleep_idle_seconds: u64,
     pub reasoning_effort: ReasoningEffort,
@@ -113,9 +113,9 @@ pub struct LlamaServerConfig {
 impl Default for LlamaServerConfig {
     fn default() -> Self {
         Self {
-            executable: PathBuf::from(r"C:\llama.cpp\llama-server.exe"),
+            executable: PathBuf::from(r"C:\robigus\robigusd.exe"),
             model_path: PathBuf::from(
-                r"D:\Modeles_LLM\Qwen4-35B-A3B-Uncensored\Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf",
+                r"C:\Modeles_LLM\Qwen4-35B-A3B-Uncensored\Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf",
             ),
             host: "127.0.0.1".to_owned(),
             port: 9931,
@@ -157,13 +157,13 @@ impl LlamaServerConfig {
             .unwrap_or_else(|| "Qwen4-35B-A3B".to_owned())
     }
 
-    /// Returns `true` when `executable` points to `ocakd` rather than `llama-server`.
+    /// Returns `true` when `executable` points to `robigusd` rather than `llama-server`.
     #[must_use]
-    pub fn is_ocakd(&self) -> bool {
+    pub fn is_robigusd(&self) -> bool {
         self.executable
             .file_stem()
             .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("ocakd"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("robigusd"))
     }
 }
 
@@ -368,22 +368,6 @@ impl AppConfig {
 
     /// Clamps/sanitizes invalid or out-of-range configuration values loaded from disk or overrides.
     pub fn sanitize(&mut self) {
-        // One-time migration: configs persisted before the ocakd switch point at
-        // `llama-server.exe`, which cannot run with ocakd's arguments. Only
-        // rewrite when the default ocakd binary actually exists on this
-        // machine — otherwise keep the stored path so the startup error stays
-        // accurate instead of silently pointing at a missing file.
-        let exe_name = self
-            .llama
-            .executable
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let default_exe = LlamaServerConfig::default().executable;
-        if exe_name.contains("llama-server") && default_exe.exists() {
-            self.llama.executable = default_exe;
-        }
         if self.llama.host.trim().is_empty() {
             self.llama.host = "127.0.0.1".to_owned();
         } else {
