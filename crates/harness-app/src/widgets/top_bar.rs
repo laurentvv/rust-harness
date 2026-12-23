@@ -176,8 +176,8 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                         }
                     }
                     _ => {
-                        let backend = if state.config.llama.is_ocakd() {
-                            "ocakd"
+                        let backend = if state.config.llama.is_robigusd() {
+                            "robigusd"
                         } else {
                             "llama.cpp"
                         };
@@ -198,8 +198,8 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                     }
                 }
 
-                let cfg_backend = if state.config.llama.is_ocakd() {
-                    "ocakd"
+                let cfg_backend = if state.config.llama.is_robigusd() {
+                    "robigusd"
                 } else {
                     "llama.cpp"
                 };
@@ -354,7 +354,7 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                     ));
 
                     if state.metrics.context_max_tokens == 0 {
-                        // Model still loading (ocakd reports the served context
+                        // Model still loading (robigusd reports the served context
                         // only once resident): nothing to gauge yet — a 0-max
                         // gauge would clamp to a full red ring.
                         pill_badge(ui, "chargement…", Palette::TEXT_MUTED, Palette::CARD)

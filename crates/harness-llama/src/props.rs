@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Reasoning effort levels exposed for Qwen4-style templates through ocakd's
+/// Reasoning effort levels exposed for Qwen4-style templates through robigusd's
 /// `chat_template_kwargs`.
 pub const REASONING_EFFORT_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
 
@@ -118,27 +118,27 @@ pub fn parse_props_json(val: &Value) -> LlamaProps {
     }
 }
 
-/// Probes either `ocakd` (`GET /v1/models`) or `llama-server` (`GET /props`) depending on
-/// `is_ocakd`, falling back automatically if an external server of the other backend is attached.
+/// Probes either `robigusd` (`GET /v1/models`) or `llama-server` (`GET /props`) depending on
+/// `is_robigusd`, falling back automatically if an external server of the other backend is attached.
 pub async fn fetch_backend_props(
     http: &Client,
     base_url: &str,
     expected_id: Option<&str>,
-    is_ocakd: bool,
+    is_robigusd: bool,
 ) -> Result<LlamaProps> {
-    if is_ocakd {
+    if is_robigusd {
         fetch_props(http, base_url, expected_id).await
     } else {
         fetch_llama_props(http, base_url).await
     }
 }
 
-/// Probes the `ocakd` model catalog (`GET /v1/models`) and builds [`LlamaProps`]
+/// Probes the `robigusd` model catalog (`GET /v1/models`) and builds [`LlamaProps`]
 /// for the requested model.
 ///
 /// `expected_id` selects a catalog entry by id (the models folder may hold
 /// several GGUFs, e.g. a drafter file); `None` picks the first native
-/// (`native-vulkan`) entry. `n_ctx` comes from `ocak.max_ctx`, which is only
+/// (`native-vulkan`) entry. `n_ctx` comes from `robigus.max_ctx`, which is only
 /// populated once the model is resident — callers must load the model first
 /// (see [`crate::manager`]) or accept `n_ctx == 0` for cold entries.
 pub async fn fetch_props(
@@ -159,10 +159,11 @@ pub async fn fetch_props(
         .json()
         .await
         .context("invalid JSON from /v1/models")?;
-    parse_models_json(&val, expected_id).with_context(|| format!("no usable ocakd model in {url}"))
+    parse_models_json(&val, expected_id)
+        .with_context(|| format!("no usable robigusd model in {url}"))
 }
 
-/// Builds [`LlamaProps`] from an `ocakd` `/v1/models` response.
+/// Builds [`LlamaProps`] from an `robigusd` `/v1/models` response.
 pub fn parse_models_json(val: &Value, expected_id: Option<&str>) -> Result<LlamaProps> {
     let entries = val
         .get("data")
@@ -171,11 +172,11 @@ pub fn parse_models_json(val: &Value, expected_id: Option<&str>) -> Result<Llama
 
     fn from_entry(entry: &Value) -> Option<LlamaProps> {
         let id = entry.get("id")?.as_str()?;
-        let ocak = entry.get("ocak")?;
-        if ocak.get("engine").and_then(Value::as_str) != Some("native-vulkan") {
+        let robigus = entry.get("robigus")?;
+        if robigus.get("engine").and_then(Value::as_str) != Some("native-vulkan") {
             return None;
         }
-        let n_ctx = ocak
+        let n_ctx = robigus
             .get("max_ctx")
             .and_then(Value::as_u64)
             .unwrap_or(0)
@@ -204,17 +205,17 @@ pub fn parse_models_json(val: &Value, expected_id: Option<&str>) -> Result<Llama
     props.with_context(|| "no native-vulkan model matching the request in /v1/models")
 }
 
-/// Polls runtime telemetry for either `ocakd` (`GET /v1/ocak/status`) or `llama-server`
+/// Polls runtime telemetry for either `robigusd` (`GET /v1/robigus/status`) or `llama-server`
 /// (`GET /slots` + `GET /metrics`).
 pub async fn poll_runtime_metrics(
     http: &Client,
     base_url: &str,
-    is_ocakd: bool,
+    is_robigusd: bool,
     metrics: &mut LlamaMetrics,
 ) {
-    if is_ocakd {
+    if is_robigusd {
         let Ok(resp) = http
-            .get(format!("{base_url}/v1/ocak/status"))
+            .get(format!("{base_url}/v1/robigus/status"))
             .timeout(PROBE_TIMEOUT)
             .send()
             .await
@@ -311,7 +312,7 @@ pub fn parse_prometheus_metrics(text: &str) -> (f32, f32) {
     (prompt_tps, gen_tps)
 }
 
-/// Applies an `ocakd` status payload to the telemetry metrics.
+/// Applies an `robigusd` status payload to the telemetry metrics.
 pub fn apply_status_metrics(val: &Value, metrics: &mut LlamaMetrics) {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -356,7 +357,7 @@ pub fn apply_status_metrics(val: &Value, metrics: &mut LlamaMetrics) {
     if let Some(ctx) = val.pointer("/active/max_ctx").and_then(Value::as_u64) {
         metrics.context_max_tokens = ctx as usize;
     }
-    // Ocakd has no slot table: "active" means a model is resident.
+    // Robigusd has no slot table: "active" means a model is resident.
     metrics.active_slots = u32::from(val.get("active").is_some_and(Value::is_object));
 }
 
@@ -369,11 +370,11 @@ mod tests {
         json!({
             "object": "list",
             "data": [
-                {"id": "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS", "object": "model", "owned_by": "ocak",
-                 "ocak": {"arch": "qwen4exp", "engine": "native-vulkan", "residency": "cold_catalog",
+                {"id": "Qwen4-35B-A3B-Uncensored-AD-IQ4_XS", "object": "model", "owned_by": "robigus",
+                 "robigus": {"arch": "qwen4exp", "engine": "native-vulkan", "residency": "cold_catalog",
                           "modalities": ["text"], "max_ctx": null}},
-                {"id": "dflash-Qwen4-35B-A3B-Q8_0", "object": "model", "owned_by": "ocak",
-                 "ocak": {"arch": "dflash", "engine": "bridge-llama", "residency": "cold_catalog",
+                {"id": "dflash-Qwen4-35B-A3B-Q8_0", "object": "model", "owned_by": "robigus",
+                 "robigus": {"arch": "dflash", "engine": "bridge-llama", "residency": "cold_catalog",
                           "modalities": ["text"], "max_ctx": null}}
             ]
         })
@@ -404,8 +405,8 @@ mod tests {
         let mut val = catalog();
         val["data"].as_array_mut().expect("data").insert(
             0,
-            json!({"id": "Other-Qwen4-Native", "object": "model", "owned_by": "ocak",
-                       "ocak": {"arch": "qwen4exp", "engine": "native-vulkan",
+            json!({"id": "Other-Qwen4-Native", "object": "model", "owned_by": "robigus",
+                       "robigus": {"arch": "qwen4exp", "engine": "native-vulkan",
                                 "residency": "cold_catalog", "max_ctx": null}}),
         );
         let props =
@@ -416,7 +417,7 @@ mod tests {
     #[test]
     fn parses_resident_ctx_from_models() {
         let mut val = catalog();
-        val["data"][0]["ocak"]["max_ctx"] = json!(32768u64);
+        val["data"][0]["robigus"]["max_ctx"] = json!(32768u64);
         let props = parse_models_json(&val, None).expect("props");
         assert_eq!(props.n_ctx, 32768);
     }

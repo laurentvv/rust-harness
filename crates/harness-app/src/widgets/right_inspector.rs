@@ -414,8 +414,8 @@ fn show_jobs_logs_tab(ui: &mut egui::Ui, state: &mut UiState) {
     }
 
     ui.separator();
-    let console_title = if state.config.llama.is_ocakd() {
-        "Console ocakd"
+    let console_title = if state.config.llama.is_robigusd() {
+        "Console robigusd"
     } else {
         "Console llama.cpp"
     };

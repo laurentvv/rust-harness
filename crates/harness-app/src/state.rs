@@ -846,7 +846,7 @@ fn read_git_status_map(workspace: &Path) -> HashMap<String, String> {
     map
 }
 
-/// Parses `ocakd` log prefill progress lines (`prompt processing, n_tokens = 4096, progress = 0.67, t = 76.54 s / 63.85 tokens per second`).
+/// Parses `robigusd` log prefill progress lines (`prompt processing, n_tokens = 4096, progress = 0.67, t = 76.54 s / 63.85 tokens per second`).
 pub fn parse_llama_prefill_line(line: &str) -> Option<(f32, usize, f32)> {
     if !line.contains("prompt processing,") {
         return None;

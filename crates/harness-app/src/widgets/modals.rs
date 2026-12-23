@@ -96,8 +96,8 @@ fn show_command_palette(ctx: &egui::Context, state: &mut UiState) {
         let q = state.palette_query.trim().to_lowercase();
         let mut items: Vec<PaletteItem> = Vec::new();
 
-        let backend = if state.config.llama.is_ocakd() {
-            "ocakd"
+        let backend = if state.config.llama.is_robigusd() {
+            "robigusd"
         } else {
             "llama.cpp"
         };
@@ -246,8 +246,8 @@ fn show_llama_settings_modal(ctx: &egui::Context, state: &mut UiState) {
     let mut save_and_close = false;
     let mut save_and_restart = false;
 
-    let draft_backend = if state.settings_draft.llama.is_ocakd() {
-        "ocakd"
+    let draft_backend = if state.settings_draft.llama.is_robigusd() {
+        "robigusd"
     } else {
         "llama.cpp"
     };
@@ -265,7 +265,7 @@ fn show_llama_settings_modal(ctx: &egui::Context, state: &mut UiState) {
             .num_columns(2)
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
-                ui.label("Binaire serveur (llama-server / ocakd) :");
+                ui.label("Binaire serveur (llama-server / robigusd) :");
                 let mut exe_str = state
                     .settings_draft
                     .llama

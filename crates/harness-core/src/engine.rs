@@ -136,7 +136,7 @@ pub struct AgentHandle {
     pub join_handle: tokio::task::JoinHandle<()>,
 }
 
-/// Core agent engine owning the workspace, EventStore, `ocakd`, tools, and loop.
+/// Core agent engine owning the workspace, EventStore, `robigusd`, tools, and loop.
 pub struct AgentEngine {
     workspace: PathBuf,
     config: AppConfig,
@@ -382,7 +382,7 @@ impl AgentEngine {
         }
     }
 
-    /// Main event loop handling UI commands, `ocakd` health/auto-start, and active turns.
+    /// Main event loop handling UI commands, `robigusd` health/auto-start, and active turns.
     pub async fn run(&mut self, mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>) {
         self.emit_full_session_state();
         self.check_project_trust();
@@ -410,7 +410,7 @@ impl AgentEngine {
                     self.refresh_telemetry().await;
                 }
                 maybe_cmd = cmd_rx.recv() => {
-                    // A closed channel means the UI is gone: stop ocakd cleanly instead
+                    // A closed channel means the UI is gone: stop robigusd cleanly instead
                     // of relying on the Job Object to reap it at process exit.
                     let Some(cmd) = maybe_cmd else {
                         self.shutdown_requested = true;
@@ -449,7 +449,7 @@ impl AgentEngine {
                     metrics.server_state = LlamaServerState::Error(e.to_string());
                     let _ = ui_tx.send(AgentUpdate::Metrics(metrics));
                     let _ = ui_tx.send(AgentUpdate::Toast {
-                        message: format!("ocakd: {e}"),
+                        message: format!("robigusd: {e}"),
                         is_error: true,
                     });
                 }
@@ -462,7 +462,7 @@ impl AgentEngine {
         let _ = self.ui_tx.send(AgentUpdate::BackgroundJobs(jobs));
 
         let base_url = self.config.llama.base_url();
-        let is_ocakd = self.config.llama.is_ocakd();
+        let is_robigusd = self.config.llama.is_robigusd();
         let current_state = self.llama.state();
         // Probe even when the state says Healthy: a dead server must be reflected instead of
         // freezing stale metrics behind the old short-circuit.
@@ -473,7 +473,7 @@ impl AgentEngine {
                     self.llama.http(),
                     &base_url,
                     Some(&self.config.llama.display_model_name()),
-                    is_ocakd,
+                    is_robigusd,
                 )
                 .await
                 .ok();
@@ -491,12 +491,16 @@ impl AgentEngine {
             poll_runtime_metrics(
                 self.llama.http(),
                 &base_url,
-                is_ocakd,
+                is_robigusd,
                 &mut self.last_metrics,
             )
             .await;
         } else if matches!(current_state, LlamaServerState::Healthy { .. }) {
-            let label = if is_ocakd { "ocakd" } else { "llama-server" };
+            let label = if is_robigusd {
+                "robigusd"
+            } else {
+                "llama-server"
+            };
             self.last_metrics.server_state =
                 LlamaServerState::Error(format!("{label} injoignable (health check KO)"));
         } else {
@@ -892,7 +896,7 @@ impl AgentEngine {
                 let ui_tx = self.ui_tx.clone();
                 let mut metrics = self.last_metrics.clone();
                 metrics.server_state = LlamaServerState::Starting {
-                    message: "Redémarrage ocakd...".to_owned(),
+                    message: "Redémarrage robigusd...".to_owned(),
                 };
                 let _ = ui_tx.send(AgentUpdate::Metrics(metrics.clone()));
                 tokio::spawn(async move {
@@ -1289,12 +1293,12 @@ impl AgentEngine {
         );
         self.turn_seq.store(user_ev.seq, Ordering::SeqCst);
 
-        // Ensure ocakd is reachable (or auto-started).
+        // Ensure robigusd is reachable (or auto-started).
         let base_url = self.config.llama.base_url();
         if !self.llama.probe_health(&base_url).await {
             if !self.config.llama.auto_start {
                 anyhow::bail!(
-                    "ocakd injoignable sur {base_url} et démarrage automatique désactivé \
+                    "robigusd injoignable sur {base_url} et démarrage automatique désactivé \
                      (--no-autostart / auto_start = false)"
                 );
             }
@@ -3219,7 +3223,7 @@ pub async fn run_headless_prompt(
                     is_error: true,
                 } => eprintln!("{message}"),
                 // Shown with RUST_LOG=debug.
-                AgentUpdate::LlamaLogLine(l) => debug!("[ocakd] {l}"),
+                AgentUpdate::LlamaLogLine(l) => debug!("[robigusd] {l}"),
                 _ => {}
             }
         }
@@ -3371,7 +3375,7 @@ mod tests {
                         200,
                         "OK",
                         Some("application/json"),
-                        "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen4-Mock\",\"object\":\"model\",\"owned_by\":\"ocak\",\"ocak\":{\"arch\":\"qwen4exp\",\"engine\":\"native-vulkan\",\"residency\":\"resident\",\"modalities\":[\"text\"],\"max_ctx\":32768}}]}",
+                        "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen4-Mock\",\"object\":\"model\",\"owned_by\":\"robigus\",\"robigus\":{\"arch\":\"qwen4exp\",\"engine\":\"native-vulkan\",\"residency\":\"resident\",\"modalities\":[\"text\"],\"max_ctx\":32768}}]}",
                     )
                     .await;
                 } else if first_line.starts_with("POST /v1/chat/completions") {
