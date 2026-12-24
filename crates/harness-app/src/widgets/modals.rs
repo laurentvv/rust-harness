@@ -332,10 +332,10 @@ fn show_llama_settings_modal(ctx: &egui::Context, state: &mut UiState) {
                 });
                 ui.end_row();
 
-                ui.label("Démarrage auto :");
+                ui.label("Chargement auto :");
                 ui.checkbox(
                     &mut state.settings_draft.llama.auto_start,
-                    format!("Lancer {draft_backend} au démarrage"),
+                    format!("Lancer {draft_backend} au premier message"),
                 );
                 ui.end_row();
 

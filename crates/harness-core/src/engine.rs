@@ -382,14 +382,13 @@ impl AgentEngine {
         }
     }
 
-    /// Main event loop handling UI commands, `robigusd` health/auto-start, and active turns.
+    /// Main event loop handling UI commands, `robigusd` health, and active turns.
+    ///
+    /// Opening the app never loads the model: that takes most of the VRAM, so it waits for an
+    /// explicit start or for the first message.
     pub async fn run(&mut self, mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>) {
         self.emit_full_session_state();
         self.check_project_trust();
-
-        if self.config.llama.auto_start {
-            self.start_llama_in_background();
-        }
 
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
@@ -1293,22 +1292,16 @@ impl AgentEngine {
         );
         self.turn_seq.store(user_ev.seq, Ordering::SeqCst);
 
-        // Ensure robigusd is reachable (or auto-started).
+        // Ensure robigusd is reachable, loading the model if it is not.
         let base_url = self.config.llama.base_url();
         if !self.llama.probe_health(&base_url).await {
             if !self.config.llama.auto_start {
                 anyhow::bail!(
-                    "robigusd injoignable sur {base_url} et démarrage automatique désactivé \
+                    "modèle non chargé ({base_url} injoignable) et chargement automatique désactivé \
                      (--no-autostart / auto_start = false)"
                 );
             }
-            let props = self
-                .llama
-                .ensure_started(&self.config.llama, Some(self.llama_log_tx.clone()))
-                .await?;
-            self.last_metrics.server_state = self.llama.state();
-            self.last_metrics.context_max_tokens = props.n_ctx as usize;
-            self.last_metrics.props = Some(props);
+            self.load_model_for_turn(&cancel, cmd_rx).await?;
         }
 
         let client = LlamaClient::new(self.llama.http().clone(), base_url);
@@ -2794,6 +2787,59 @@ impl AgentEngine {
         }
     }
 
+    /// Loads the model for the turn that needs it. The load takes tens of seconds: Stop and
+    /// Shutdown abort it and release the memory; the caller then sees `cancel` set.
+    async fn load_model_for_turn(
+        &mut self,
+        cancel: &CancellationToken,
+        cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
+    ) -> Result<()> {
+        self.last_metrics.server_state = LlamaServerState::Starting {
+            message: format!(
+                "Chargement de {}...",
+                self.config.llama.display_model_name()
+            ),
+        };
+        let _ = self
+            .ui_tx
+            .send(AgentUpdate::Metrics(self.last_metrics.clone()));
+
+        let llama = Arc::clone(&self.llama);
+        let cfg = self.config.llama.clone();
+        let log_tx = self.llama_log_tx.clone();
+        let token = cancel.clone();
+        let load = async move {
+            tokio::select! {
+                res = llama.ensure_started(&cfg, Some(log_tx)) => Some(res),
+                () = token.cancelled() => None,
+            }
+        };
+        match self.stream_with_commands(load, cmd_rx).await {
+            Some(res) => {
+                let props = res?;
+                self.last_metrics.context_max_tokens = props.n_ctx as usize;
+                self.last_metrics.props = Some(props);
+            }
+            None => {
+                self.llama.stop().await;
+                let sid = self.current_session_id();
+                self.append_and_emit(
+                    &sid,
+                    SurfaceOp::Append,
+                    EventPayload::UserMessage {
+                        text: "[Request interrupted by user]".to_owned(),
+                        hidden: false,
+                    },
+                );
+            }
+        }
+        self.last_metrics.server_state = self.llama.state();
+        let _ = self
+            .ui_tx
+            .send(AgentUpdate::Metrics(self.last_metrics.clone()));
+        Ok(())
+    }
+
     /// Drives one LLM stream to completion, answering the commands that arrive meanwhile.
     async fn stream_with_commands<F, T>(
         &mut self,
@@ -3875,6 +3921,80 @@ mod tests {
         assert!(
             sessions.iter().any(|s| s.title == "[Tâche] write"),
             "read-only delegation must open a child session"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn model_loads_on_the_first_message_and_stop_aborts_the_load() {
+        let ws = temp_workspace("lazy_load");
+        // Accepts connections and never answers: every health probe runs into its 2 s timeout,
+        // which leaves the load pending long enough to be stopped.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let mut cfg = test_config(port);
+        cfg.llama.auto_start = true;
+        // Never spawn a real server from a test.
+        cfg.llama.executable = ws.join("missing").join("robigusd.exe");
+
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let mut engine = AgentEngine::new(ws.clone(), cfg, ui_tx).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let run_task = tokio::spawn(async move { engine.run(cmd_rx).await });
+
+        // Opening the app only reports the model as not loaded.
+        let first = wait_for_update(&mut ui_rx, |u| matches!(u, AgentUpdate::Metrics(_))).await;
+        let AgentUpdate::Metrics(first) = first else {
+            unreachable!()
+        };
+        assert_eq!(first.server_state, LlamaServerState::Stopped);
+
+        cmd_tx
+            .send(UiCommand::SendPrompt {
+                text: "hello".to_owned(),
+            })
+            .unwrap();
+        wait_for_update(&mut ui_rx, |u| {
+            matches!(u, AgentUpdate::Metrics(m)
+                if matches!(m.server_state, LlamaServerState::Starting { .. }))
+        })
+        .await;
+        cmd_tx.send(UiCommand::StopTurn).unwrap();
+        wait_for_update(
+            &mut ui_rx,
+            |u| matches!(u, AgentUpdate::Metrics(m) if m.server_state == LlamaServerState::Stopped),
+        )
+        .await;
+        wait_for_update(&mut ui_rx, |u| {
+            matches!(u, AgentUpdate::AgentBusy { busy: false, .. })
+        })
+        .await;
+
+        cmd_tx.send(UiCommand::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), run_task)
+            .await
+            .expect("engine must shut down promptly")
+            .expect("engine task");
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let sid = store.list_sessions(&ws).unwrap()[0].id.clone();
+        let events = store.load_events(&sid).unwrap();
+        assert_eq!(
+            user_messages(&events),
+            vec![
+                "hello".to_owned(),
+                "[Request interrupted by user]".to_owned()
+            ]
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.payload, EventPayload::SystemNote { is_error: true, .. }))
         );
         let _ = std::fs::remove_dir_all(&ws);
     }
