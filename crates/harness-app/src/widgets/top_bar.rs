@@ -1,4 +1,4 @@
-use crate::state::UiState;
+use crate::state::{UiState, reduced_context_message};
 use crate::theme::{Palette, pill_badge};
 use egui::{Align, Color32, Frame, Layout, Margin, RichText, Stroke, Vec2, pos2};
 use egui_phosphor::regular;
@@ -128,7 +128,7 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                             true,
                         ),
                         LlamaServerState::Stopped => {
-                            (Palette::TEXT_DIM, "Arrêté".to_owned(), "arrêté", false)
+                            (Palette::TEXT_DIM, "Non chargé".to_owned(), "non chargé", false)
                         }
                         LlamaServerState::Error(_) => {
                             (Palette::DANGER, "Erreur".to_owned(), "erreur", false)
@@ -160,6 +160,12 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                 .on_hover_text(match &state.metrics.server_state {
                     LlamaServerState::Error(e) => e.clone(),
                     LlamaServerState::Starting { message } => message.clone(),
+                    LlamaServerState::Stopped if state.config.llama.auto_start => format!(
+                        "{model_label} n'est pas chargé.\nIl se chargera à votre premier message, ou avec « Charger »."
+                    ),
+                    LlamaServerState::Stopped => {
+                        format!("{model_label} n'est pas chargé.\nCliquez sur « Charger ».")
+                    }
                     _ => format!(
                         "{model_label} · {} ({mode_note})",
                         state.config.llama.base_url()
@@ -169,7 +175,7 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                 match state.metrics.server_state {
                     LlamaServerState::Stopped | LlamaServerState::Error(_) => {
                         if ui
-                            .small_button(format!("{} Démarrer", regular::PLAY))
+                            .small_button(format!("{} Charger", regular::PLAY))
                             .clicked()
                         {
                             state.send_cmd(UiCommand::LlamaStart);
@@ -353,7 +359,14 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                         state.metrics.prompt_tokens, state.metrics.cached_tokens
                     ));
 
-                    if state.metrics.context_max_tokens == 0 {
+                    if state.metrics.server_state == LlamaServerState::Stopped {
+                        // Nothing is served: a gauge would show the configured context as if
+                        // it had been granted.
+                        pill_badge(ui, "non chargé", Palette::TEXT_MUTED, Palette::CARD)
+                            .on_hover_text(
+                                "Modèle non chargé — contexte connu une fois le modèle chargé",
+                            );
+                    } else if state.metrics.context_max_tokens == 0 {
                         // Model still loading (robigusd reports the served context
                         // only once resident): nothing to gauge yet — a 0-max
                         // gauge would clamp to a full red ring.
@@ -369,6 +382,12 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
                             state.config.context.auto_compact_enabled,
                             state.config.context.auto_compact_threshold_pct,
                             state.metrics.using_exact_prompt_tokens,
+                            state
+                                .metrics
+                                .reduced_context(state.config.llama.ctx_size)
+                                .map(|served| {
+                                    reduced_context_message(state.config.llama.ctx_size, served)
+                                }),
                         );
                     }
                 });
@@ -397,6 +416,7 @@ fn draw_context_gauge(
     auto_compact_enabled: bool,
     auto_compact_pct: u8,
     using_exact: bool,
+    reduced: Option<String>,
 ) {
     let ratio = (used as f32 / max as f32).clamp(0.0, 1.0);
     let color = if ratio >= f32::from(auto_compact_pct) / 100.0 {
@@ -428,7 +448,7 @@ fn draw_context_gauge(
         }
         let ac_tag = if auto_compact_enabled { " AC" } else { "" };
         let label = format!("{:.1}k/{}k{ac_tag}", used as f32 / 1000.0, max / 1000);
-        let tip = format!(
+        let mut tip = format!(
             "Contexte ({}): {used} / {max} tokens\nAuto-compact: {}",
             if using_exact {
                 "exact backend"
@@ -441,7 +461,14 @@ fn draw_context_gauge(
                 "désactivé".to_owned()
             }
         );
-        ui.label(RichText::new(label).size(11.5).color(Palette::TEXT_MUTED))
+        // The toast fades after a few seconds: keep the reduced context visible here.
+        let (label, label_color) = if let Some(message) = reduced {
+            tip = format!("{message}\n\n{tip}");
+            (format!("{} {label}", regular::WARNING), Palette::WARNING)
+        } else {
+            (label, Palette::TEXT_MUTED)
+        };
+        ui.label(RichText::new(label).size(11.5).color(label_color))
             .on_hover_text(&tip);
         resp.on_hover_text(tip);
     });

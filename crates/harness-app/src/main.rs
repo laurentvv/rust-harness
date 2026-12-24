@@ -29,7 +29,7 @@ struct Cli {
     /// Override llama-server / robigusd TCP port (default 9931).
     #[arg(long)]
     port: Option<u16>,
-    /// Do not automatically spawn llama-server / robigusd on startup.
+    /// Do not automatically spawn llama-server / robigusd on the first message.
     #[arg(long)]
     no_autostart: bool,
     /// Use the hardware GPU for UI rendering instead of the default CPU software renderer (WARP).

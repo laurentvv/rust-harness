@@ -2,8 +2,8 @@ use crate::theme::SyntaxHighlighter;
 use egui_commonmark::CommonMarkCache;
 use harness_protocol::{
     AgentUpdate, AppConfig, ApprovalRequest, BackgroundJobInfo, CheckpointInfo, CriterionItem,
-    DiffFileSummary, EventPayload, LlamaMetrics, SessionEvent, SessionInfo, StreamDelta, TodoItem,
-    ToolResultRecord, UiCommand,
+    DiffFileSummary, EventPayload, LlamaMetrics, LlamaServerState, SessionEvent, SessionInfo,
+    StreamDelta, TodoItem, ToolResultRecord, UiCommand,
 };
 use similar::ChangeTag;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -50,6 +50,43 @@ pub struct ToastItem {
     pub message: String,
     pub is_error: bool,
     pub created_at: Instant,
+}
+
+/// Announces a context smaller than configured once per change: metrics arrive every few seconds.
+#[derive(Debug, Default)]
+pub struct ReducedContextAlert {
+    announced: Option<(u32, usize)>,
+}
+
+impl ReducedContextAlert {
+    fn update(&mut self, requested: u32, metrics: &LlamaMetrics) -> Option<String> {
+        let Some(served) = metrics.reduced_context(requested) else {
+            // Only a known, sufficient context re-arms the alert, not a passing probe failure.
+            if matches!(metrics.server_state, LlamaServerState::Healthy { .. })
+                && metrics.context_max_tokens > 0
+            {
+                self.announced = None;
+            }
+            return None;
+        };
+        let current = Some((requested, served));
+        if self.announced == current {
+            return None;
+        }
+        self.announced = current;
+        Some(reduced_context_message(requested, served))
+    }
+}
+
+/// User-facing explanation shared by the toast and the context gauge tooltip.
+#[must_use]
+pub fn reduced_context_message(requested: u32, served: usize) -> String {
+    format!(
+        "Contexte réduit : {}k au lieu de {}k. La VRAM était sans doute occupée au chargement.\n\
+         Libérez-la, puis redémarrez le serveur.",
+        served / 1000,
+        requested / 1000
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +191,7 @@ pub struct UiState {
     usage_chart_cache: Option<(String, usize, i64)>,
     pub usage_chart: crate::widgets::usage_chart::UsageSeries,
     pub toasts: Vec<ToastItem>,
+    reduced_context_alert: ReducedContextAlert,
     pub clipboard: Option<arboard::Clipboard>,
 }
 
@@ -241,6 +279,7 @@ impl UiState {
             usage_chart_cache: None,
             usage_chart: crate::widgets::usage_chart::UsageSeries::default(),
             toasts: Vec::new(),
+            reduced_context_alert: ReducedContextAlert::default(),
             clipboard: arboard::Clipboard::new().ok(),
         };
         s.refresh_workspace_files();
@@ -538,7 +577,15 @@ impl UiState {
                 }
                 AgentUpdate::SessionsList(list) => self.sessions = list,
                 AgentUpdate::CheckpointsList(list) => self.checkpoints = list,
-                AgentUpdate::Metrics(m) => self.metrics = m,
+                AgentUpdate::Metrics(m) => {
+                    self.metrics = m;
+                    if let Some(message) = self
+                        .reduced_context_alert
+                        .update(self.config.llama.ctx_size, &self.metrics)
+                    {
+                        self.push_toast(message, true);
+                    }
+                }
                 AgentUpdate::AgentBusy {
                     busy,
                     paused,
@@ -906,5 +953,29 @@ mod tests {
         assert_eq!(tok, 4087);
         assert!((tps - 63.85).abs() < 0.01);
         assert!(parse_llama_prefill_line("normal server log").is_none());
+    }
+
+    #[test]
+    fn reduced_context_alert_fires_once_and_rearms_after_recovery() {
+        let mut metrics = LlamaMetrics {
+            server_state: LlamaServerState::Healthy { managed: true },
+            context_max_tokens: 6_144,
+            ..LlamaMetrics::default()
+        };
+        let mut alert = ReducedContextAlert::default();
+        let message = alert.update(131_072, &metrics).expect("first alert");
+        assert!(message.contains("6k au lieu de 131k"), "{message}");
+        assert!(alert.update(131_072, &metrics).is_none());
+
+        // A failed probe must not announce the same shortfall again.
+        metrics.server_state = LlamaServerState::Error("probe".to_owned());
+        assert!(alert.update(131_072, &metrics).is_none());
+        metrics.server_state = LlamaServerState::Healthy { managed: true };
+        assert!(alert.update(131_072, &metrics).is_none());
+
+        metrics.context_max_tokens = 131_072;
+        assert!(alert.update(131_072, &metrics).is_none());
+        metrics.context_max_tokens = 6_144;
+        assert!(alert.update(131_072, &metrics).is_some());
     }
 }

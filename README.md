@@ -123,6 +123,8 @@ Open or switch target repositories at any time using any of these methods:
   --models-dir <model folder> --host 127.0.0.1 --port 9931 --max-ctx 32768
   --sleep-idle-seconds 999999999
   ```
+- **Model loading**: opening the app loads nothing and shows the model as not loaded (*Non chargé*). It loads with *Charger* or on the first message (`auto_start`, toggle in `⚙`); Stop aborts a load in progress.
+- **Reduced context alert**: Robigus shrinks `--max-ctx` to the VRAM free when the model loads. When the served context is more than 10% below the configured one, the app shows a toast and a ⚠ on the context gauge: free the VRAM, then restart the server.
 - **Optional speculative decoding**: set a small *Draft GGUF* in `⚙` (adds `--model-draft`).
 - **Auto-review**: optional `/review` fresh-memory session chained at the end of a `/goal` loop (`auto_review_after_goal`, toggle in `⚙` or the `/goal` dialog).
 - **UI Settings (`⚙`)**: Adjust binary/model paths, host/port, context size, KV quantization (`f16` / `q8_0` / `q4_0`), Flash Attention, VRAM profile (`--fit on`, `--cpu-moe`, `--n-cpu-moe + --moe-cache-mib`), sampling, and auto-start.
