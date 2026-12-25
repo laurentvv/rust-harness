@@ -9,8 +9,15 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+/// Default maximum wait for HTTP response headers (covers cold prefill on large local contexts).
+pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default maximum wait for the first SSE chunk after headers (covers cold prefill).
+pub const DEFAULT_FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default maximum idle silence between consecutive SSE chunks once streaming has started.
+pub const DEFAULT_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Chat message sent to `llama-server` `/v1/chat/completions`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +101,9 @@ pub struct CompletionResult {
 pub struct LlamaClient {
     http: Client,
     base_url: String,
+    header_timeout: Duration,
+    first_chunk_timeout: Duration,
+    chunk_idle_timeout: Duration,
 }
 
 impl LlamaClient {
@@ -102,7 +112,24 @@ impl LlamaClient {
         Self {
             http,
             base_url: base_url.into(),
+            header_timeout: DEFAULT_HEADER_TIMEOUT,
+            first_chunk_timeout: DEFAULT_FIRST_CHUNK_TIMEOUT,
+            chunk_idle_timeout: DEFAULT_CHUNK_IDLE_TIMEOUT,
         }
+    }
+
+    /// Overrides the response-header, first-chunk, and inter-chunk idle timeouts.
+    #[must_use]
+    pub fn with_timeouts(
+        mut self,
+        header_timeout: Duration,
+        first_chunk_timeout: Duration,
+        chunk_idle_timeout: Duration,
+    ) -> Self {
+        self.header_timeout = header_timeout;
+        self.first_chunk_timeout = first_chunk_timeout;
+        self.chunk_idle_timeout = chunk_idle_timeout;
+        self
     }
 
     /// Streams a chat completion from `/v1/chat/completions`, forwarding incremental deltas
@@ -273,8 +300,17 @@ impl LlamaClient {
                     used_text_fallback: text_fallback,
                 });
             }
-            r = self.http.post(&url).json(&Value::Object(body)).send() => {
-                r.with_context(|| format!("POST {url} failed"))?
+            r = tokio::time::timeout(
+                self.header_timeout,
+                self.http.post(&url).json(&Value::Object(body)).send(),
+            ) => {
+                match r {
+                    Ok(res) => res.with_context(|| format!("POST {url} failed"))?,
+                    Err(_) => bail!(
+                        "Timed out after {}s waiting for HTTP headers from {url}",
+                        self.header_timeout.as_secs()
+                    ),
+                }
             }
         };
 
@@ -296,18 +332,41 @@ impl LlamaClient {
         let mut usage = TokenUsage::default();
         let mut abort_guard: Option<(String, String)> = None;
 
+        let mut received_any_chunk = false;
+
         'outer: loop {
+            let chunk_timeout = if received_any_chunk {
+                self.chunk_idle_timeout
+            } else {
+                self.first_chunk_timeout
+            };
             let next_chunk = tokio::select! {
                 _ = cancel.cancelled() => {
                     finish_reason = FinishReason::Cancelled;
                     break 'outer;
                 }
-                item = stream.next() => item,
+                item = tokio::time::timeout(chunk_timeout, stream.next()) => {
+                    match item {
+                        Ok(chunk) => chunk,
+                        Err(_) => {
+                            let phase = if received_any_chunk {
+                                "SSE chunk"
+                            } else {
+                                "first SSE chunk"
+                            };
+                            bail!(
+                                "Timed out after {}s waiting for {phase} from {url}",
+                                chunk_timeout.as_secs()
+                            );
+                        }
+                    }
+                }
             };
 
             let Some(chunk_res) = next_chunk else {
                 break;
             };
+            received_any_chunk = true;
             let bytes = chunk_res.context("SSE stream read error")?;
             const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
             line_buf.extend_from_slice(&bytes);
@@ -718,6 +777,114 @@ mod tests {
         assert_eq!(
             resolve_reasoning_effort(ReasoningEffort::High, Some(&props)).as_deref(),
             Some("high")
+        );
+    }
+
+    fn test_opts() -> ChatRequestOptions {
+        ChatRequestOptions {
+            model_name: "Qwen4".to_owned(),
+            reasoning_effort: ReasoningEffort::Medium,
+            max_tokens: 1024,
+            temperature: 0.6,
+            top_p: 0.95,
+            top_k: 20,
+            min_p: 0.0,
+            seed: None,
+            tool_call_mode: ToolCallMode::Native,
+        }
+    }
+
+    #[tokio::test]
+    async fn times_out_when_server_hangs_before_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let _server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = vec![0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let client = LlamaClient::new(Client::new(), format!("http://127.0.0.1:{port}"))
+            .with_timeouts(
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+            );
+        let messages = vec![ChatMessage {
+            role: "user".to_owned(),
+            content: Some("hi".to_owned()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }];
+        let err = client
+            .stream_chat(
+                &messages,
+                &[],
+                None,
+                &test_opts(),
+                CancellationToken::new(),
+                |_| StreamAction::Continue,
+            )
+            .await
+            .expect_err("hung headers must time out");
+        assert!(
+            err.to_string().contains("HTTP headers"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn times_out_when_sse_stream_stalls_mid_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let _server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = vec![0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let head = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: text/event-stream\r\n",
+                    "Transfer-Encoding: chunked\r\n\r\n",
+                );
+                let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+                let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(frame.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let client = LlamaClient::new(Client::new(), format!("http://127.0.0.1:{port}"))
+            .with_timeouts(
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_millis(80),
+            );
+        let messages = vec![ChatMessage {
+            role: "user".to_owned(),
+            content: Some("hi".to_owned()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }];
+        let err = client
+            .stream_chat(
+                &messages,
+                &[],
+                None,
+                &test_opts(),
+                CancellationToken::new(),
+                |_| StreamAction::Continue,
+            )
+            .await
+            .expect_err("stalled SSE stream must time out");
+        assert!(
+            err.to_string().contains("SSE chunk"),
+            "unexpected error: {err}"
         );
     }
 }

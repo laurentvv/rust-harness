@@ -861,25 +861,63 @@ fn scan_workspace_files_blocking(workspace: &Path) -> Vec<WorkspaceFileEntry> {
     entries
 }
 
+/// Upper bound for the `git status` call behind the Files tab badges: a huge repository, a
+/// stuck filesystem or a credential prompt must never pin the scanner thread forever.
+const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn read_git_status_map(workspace: &Path) -> HashMap<String, String> {
-    let mut map = HashMap::new();
     let mut cmd = Command::new("git");
     // quotePath=false: git would otherwise C-escape every accented file name and the status
     // badges would never match the walker's UTF-8 paths.
     cmd.args(["-c", "core.quotePath=false", "status", "--porcelain"])
         .current_dir(workspace);
+    match run_with_timeout(cmd, GIT_STATUS_TIMEOUT) {
+        Some(stdout) => parse_git_status_porcelain(&stdout),
+        None => HashMap::new(),
+    }
+}
+
+/// Runs `cmd` and returns its stdout when it exits successfully before `timeout`; the child is
+/// killed on timeout. stdout is drained on its own thread so a full pipe cannot block the wait.
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let Ok(out) = cmd.output() else {
-        return map;
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     };
-    if !out.status.success() {
-        return map;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let out = reader.join().ok()?;
+    status.success().then_some(out)
+}
+
+fn parse_git_status_porcelain(stdout: &[u8]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let text = String::from_utf8_lossy(stdout);
     for line in text.lines() {
         if let (Some(st), Some(rest)) = (line.get(..2), line.get(3..)) {
             let status = st.trim().to_owned();
@@ -977,5 +1015,28 @@ mod tests {
         assert!(alert.update(131_072, &metrics).is_none());
         metrics.context_max_tokens = 6_144;
         assert!(alert.update(131_072, &metrics).is_some());
+    }
+
+    #[test]
+    fn run_with_timeout_kills_hung_command() {
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = Command::new("powershell.exe");
+            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("10");
+            c
+        };
+        let started = Instant::now();
+        assert!(run_with_timeout(cmd, Duration::from_millis(150)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed-out child took too long to abort: {:?}",
+            started.elapsed()
+        );
     }
 }

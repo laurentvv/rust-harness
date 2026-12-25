@@ -11,6 +11,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+/// Current SQLite schema version tracked via `PRAGMA user_version`.
+const CURRENT_SCHEMA_VERSION: i32 = 2;
+/// Maximum sessions returned by [`EventStore::list_sessions`].
+const MAX_LIST_SESSIONS: i64 = 200;
+/// Maximum checkpoints returned by [`EventStore::list_checkpoints`].
+const MAX_LIST_CHECKPOINTS: i64 = 500;
+
 /// SQLite WAL-backed append-only EventStore with surface projection, branching, and 3-way rewind.
 pub struct EventStore {
     conn: Mutex<Connection>,
@@ -33,7 +40,7 @@ impl EventStore {
 
     /// Opens or creates an EventStore at an explicit path (or `:memory:` in tests).
     pub fn open_path(db_path: &Path) -> Result<Self> {
-        let conn = Connection::open(db_path)
+        let mut conn = Connection::open(db_path)
             .with_context(|| format!("failed to open sqlite {}", db_path.display()))?;
         conn.execute_batch(
             "
@@ -41,61 +48,19 @@ impl EventStore {
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
-
-            CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY,
-                parent_id TEXT,
-                workspace_path TEXT NOT NULL,
-                title TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                active_leaf_seq INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS events (
-                session_id TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                parent_seq INTEGER,
-                timestamp TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                surface_op_json TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                PRIMARY KEY (session_id, seq),
-                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS checkpoints (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL,
-                turn_seq INTEGER NOT NULL,
-                label TEXT NOT NULL,
-                file_path TEXT NOT NULL,
-                existed_before INTEGER NOT NULL,
-                before_content TEXT,
-                after_content TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS usage_metrics (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                prompt_tokens INTEGER NOT NULL,
-                cached_tokens INTEGER NOT NULL,
-                completion_tokens INTEGER NOT NULL,
-                reasoning_tokens INTEGER NOT NULL,
-                prompt_tok_s REAL,
-                gen_tok_s REAL,
-                duration_ms INTEGER NOT NULL,
-                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-            );
             ",
         )
-        .context("failed to initialize sqlite schema")?;
+        .context("failed to configure sqlite pragmas")?;
+        migrate_schema(&mut conn, db_path)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Returns the active SQLite `PRAGMA user_version` schema version.
+    pub fn schema_version(&self) -> Result<i32> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
 
     /// Creates a new root or branched session.
@@ -126,19 +91,21 @@ impl EventStore {
         })
     }
 
-    /// Lists all sessions for a workspace ordered by newest activity.
+    /// Lists recent sessions for a workspace ordered by newest activity (bounded to [`MAX_LIST_SESSIONS`]).
     pub fn list_sessions(&self, workspace: &Path) -> Result<Vec<SessionInfo>> {
         let ws = workspace.to_string_lossy().into_owned();
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.parent_id, s.workspace_path, s.title, s.created_at, s.updated_at,
-                    s.active_leaf_seq,
-                    (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id) as cnt
+                    s.active_leaf_seq, COUNT(e.seq) AS cnt
              FROM sessions s
+             LEFT JOIN events e ON e.session_id = s.id
              WHERE s.workspace_path = ?1
-             ORDER BY s.updated_at DESC",
+             GROUP BY s.id
+             ORDER BY s.updated_at DESC
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![ws], |row| {
+        let rows = stmt.query_map(params![ws, MAX_LIST_SESSIONS], |row| {
             let created_str: String = row.get(4)?;
             let updated_str: String = row.get(5)?;
             Ok(SessionInfo {
@@ -273,67 +240,63 @@ impl EventStore {
             .optional()?
             .with_context(|| format!("session {session_id} not found"))?;
 
-        // Walk the parent chain backwards from the active leaf: events abandoned by
-        // a rewind (leaf moved back) are excluded even though their rows remain.
-        let fetch = conn.prepare(
-            "SELECT parent_seq, timestamp, surface_op_json, payload_json
-             FROM events
-             WHERE session_id = ?1 AND seq = ?2",
-        )?;
-        let mut chain: Vec<i64> = Vec::new();
-        {
-            let mut cur = Some(leaf);
-            let mut fetch = fetch;
-            // leaf 0 means an empty history (events start at seq 1): stop there.
-            while let Some(s) = cur.filter(|s| *s > 0) {
-                let row = fetch
-                    .query_row(params![session_id, s], |r| {
-                        Ok((
-                            r.get::<_, Option<i64>>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    })
-                    .optional()?
-                    .with_context(|| {
-                        format!("broken parent chain: event {s} of session {session_id} missing")
-                    })?;
-                chain.push(s);
-                cur = row.0;
-            }
+        if leaf <= 0 {
+            return Ok(Vec::new());
         }
-        chain.reverse();
 
-        let mut fetch = conn.prepare(
-            "SELECT parent_seq, timestamp, surface_op_json, payload_json
-             FROM events
-             WHERE session_id = ?1 AND seq = ?2",
+        // Walk the parent chain in a single recursive CTE (replaces the old 2*N per-row queries):
+        // events abandoned by a rewind (leaf moved back) are excluded even though their rows stay.
+        let mut stmt = conn.prepare(
+            "WITH RECURSIVE chain(seq, parent_seq, timestamp, surface_op_json, payload_json, depth) AS (
+                 SELECT seq, parent_seq, timestamp, surface_op_json, payload_json, 0
+                 FROM events
+                 WHERE session_id = ?1 AND seq = ?2
+                 UNION ALL
+                 SELECT e.seq, e.parent_seq, e.timestamp, e.surface_op_json, e.payload_json, c.depth + 1
+                 FROM events e
+                 JOIN chain c ON e.session_id = ?1 AND e.seq = c.parent_seq
+                 WHERE c.parent_seq IS NOT NULL AND c.parent_seq > 0 AND e.seq < c.seq
+             )
+             SELECT seq, parent_seq, timestamp, surface_op_json, payload_json
+             FROM chain
+             ORDER BY depth DESC",
         )?;
-        let mut out = Vec::new();
-        for seq in chain {
-            let (sid, parent_seq, ts, op_json, pl_json) = {
-                let (parent_seq, ts, op_json, pl_json) =
-                    fetch.query_row(params![session_id, seq], |r| {
-                        Ok((
-                            r.get::<_, Option<i64>>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    })?;
-                (session_id.to_owned(), parent_seq, ts, op_json, pl_json)
-            };
-            let surface_op: SurfaceOp = serde_json::from_str(&op_json)
-                .with_context(|| format!("corrupt surface_op for event {seq} of session {sid}"))?;
-            let payload: EventPayload = serde_json::from_str(&pl_json)
-                .with_context(|| format!("corrupt payload for event {seq} of session {sid}"))?;
+
+        let rows = stmt.query_map(params![session_id, leaf], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+
+        let raw_rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if raw_rows.is_empty() {
+            bail!("broken parent chain: event {leaf} of session {session_id} missing");
+        }
+        // If the oldest returned event still points to a positive parent_seq, that ancestor is missing.
+        if let Some((_, Some(missing_parent), _, _, _)) = raw_rows.first()
+            && *missing_parent > 0
+        {
+            bail!("broken parent chain: event {missing_parent} of session {session_id} missing");
+        }
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (seq, parent_seq, ts, op_json, pl_json) in raw_rows {
+            let surface_op: SurfaceOp = serde_json::from_str(&op_json).with_context(|| {
+                format!("corrupt surface_op for event {seq} of session {session_id}")
+            })?;
+            let payload: EventPayload = serde_json::from_str(&pl_json).with_context(|| {
+                format!("corrupt payload for event {seq} of session {session_id}")
+            })?;
             let timestamp = DateTime::parse_from_rfc3339(&ts)
                 .map(|dt| dt.with_timezone(&Utc))
                 // Deterministic fallback: replay must not depend on the wall clock.
                 .unwrap_or_else(|_| DateTime::<Utc>::UNIX_EPOCH);
             out.push(SessionEvent {
-                session_id: sid,
+                session_id: session_id.to_owned(),
                 seq,
                 parent_seq,
                 timestamp,
@@ -580,16 +543,17 @@ impl EventStore {
         Ok(conn.last_insert_rowid())
     }
 
-    /// Lists checkpoints for a session ordered newest first.
+    /// Lists recent checkpoints for a session ordered newest first (bounded to [`MAX_LIST_CHECKPOINTS`]).
     pub fn list_checkpoints(&self, session_id: &str) -> Result<Vec<CheckpointInfo>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, session_id, turn_seq, label, file_path, created_at
              FROM checkpoints
              WHERE session_id = ?1
-             ORDER BY id DESC",
+             ORDER BY id DESC
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![session_id], |row| {
+        let rows = stmt.query_map(params![session_id, MAX_LIST_CHECKPOINTS], |row| {
             let ts: String = row.get(5)?;
             Ok(CheckpointInfo {
                 id: row.get(0)?,
@@ -956,6 +920,134 @@ impl EventStore {
 
         msgs
     }
+}
+
+/// Applies forward-only transactional SQLite schema migrations tracked by `PRAGMA user_version`.
+///
+/// Before upgrading an already-populated on-disk database, writes a WAL-consistent snapshot
+/// (`<db>.bak-v<from>`) via `VACUUM INTO` so recovery is possible if a migration ever fails.
+fn migrate_schema(conn: &mut Connection, db_path: &Path) -> Result<()> {
+    let current: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .context("failed to read sqlite user_version")?;
+    if current > CURRENT_SCHEMA_VERSION {
+        bail!(
+            "sessions database schema version {current} is newer than supported version {CURRENT_SCHEMA_VERSION}; upgrade rust-harness before opening {}",
+            db_path.display()
+        );
+    }
+    if current == CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let existing_tables: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        [],
+        |r| r.get(0),
+    )?;
+    if existing_tables > 0 && db_path != Path::new(":memory:") {
+        backup_before_migration(conn, db_path, current)?;
+    }
+
+    let tx = conn
+        .transaction()
+        .context("failed to start schema migration transaction")?;
+
+    if current < 1 {
+        tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                workspace_path TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                active_leaf_seq INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS events (
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                parent_seq INTEGER,
+                timestamp TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                surface_op_json TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (session_id, seq),
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                turn_seq INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                existed_before INTEGER NOT NULL,
+                before_content TEXT,
+                after_content TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS usage_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                cached_tokens INTEGER NOT NULL,
+                completion_tokens INTEGER NOT NULL,
+                reasoning_tokens INTEGER NOT NULL,
+                prompt_tok_s REAL,
+                gen_tok_s REAL,
+                duration_ms INTEGER NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+            ",
+        )
+        .context("failed to apply sqlite schema v1")?;
+    }
+
+    if current < 2 {
+        tx.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_sessions_workspace_updated
+                ON sessions (workspace_path, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_checkpoints_session_id
+                ON checkpoints (session_id, id);
+            ",
+        )
+        .context("failed to apply sqlite schema v2")?;
+    }
+
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+        .context("failed to update sqlite user_version")?;
+    tx.commit()
+        .context("failed to commit sqlite schema migration")?;
+    Ok(())
+}
+
+/// Writes a consistent snapshot of `conn` (including WAL frames) next to `db_path` before a
+/// schema migration runs. Keeps any existing backup for the same source version intact.
+fn backup_before_migration(conn: &Connection, db_path: &Path, from_version: i32) -> Result<()> {
+    let mut name = db_path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("sessions.db"))
+        .to_os_string();
+    name.push(format!(".bak-v{from_version}"));
+    let backup_path = db_path.with_file_name(name);
+    if backup_path.exists() {
+        return Ok(());
+    }
+    conn.execute("VACUUM INTO ?1", params![backup_path.to_string_lossy()])
+        .with_context(|| {
+            format!(
+                "failed to create pre-migration sqlite backup at {}",
+                backup_path.display()
+            )
+        })?;
+    Ok(())
 }
 
 /// Returns the active event slice after applying the latest partial-prefix or full `SurfaceOp::Replace`.
@@ -1377,6 +1469,155 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let store = EventStore::open_for_workspace(&ws).unwrap();
         assert!(store.load_events("does-not-exist").is_err());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn schema_migration_backs_up_legacy_db_and_rejects_future_version() {
+        let ws = std::env::temp_dir().join(format!("rh_store_mig_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let db_path = ws.join("sessions.db");
+
+        // Create a legacy v0 database with one session and one event.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    parent_id TEXT,
+                    workspace_path TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    active_leaf_seq INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE events (
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    parent_seq INTEGER,
+                    timestamp TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    surface_op_json TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (session_id, seq)
+                );
+                CREATE TABLE checkpoints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    turn_seq INTEGER NOT NULL,
+                    label TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    existed_before INTEGER NOT NULL,
+                    before_content TEXT,
+                    after_content TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE usage_metrics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    prompt_tokens INTEGER NOT NULL,
+                    cached_tokens INTEGER NOT NULL,
+                    completion_tokens INTEGER NOT NULL,
+                    reasoning_tokens INTEGER NOT NULL,
+                    prompt_tok_s REAL,
+                    gen_tok_s REAL,
+                    duration_ms INTEGER NOT NULL
+                );
+                ",
+            )
+            .unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO sessions VALUES ('s1', NULL, ?1, 'Legacy', ?2, ?2, 1)",
+                params![ws.to_string_lossy().into_owned(), now],
+            )
+            .unwrap();
+            let op_json = serde_json::to_string(&SurfaceOp::Append).unwrap();
+            let pl_json = serde_json::to_string(&EventPayload::UserMessage {
+                text: "hello legacy".to_owned(),
+                hidden: false,
+            })
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events VALUES ('s1', 1, NULL, ?1, 'user_message', ?2, ?3)",
+                params![now, op_json, pl_json],
+            )
+            .unwrap();
+        }
+
+        // Opening upgrades to CURRENT_SCHEMA_VERSION, preserves data, and leaves a v0 backup.
+        let store = EventStore::open_path(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let events = store.load_events("s1").unwrap();
+        assert_eq!(events.len(), 1);
+        let backup = ws.join("sessions.db.bak-v0");
+        assert!(
+            backup.exists(),
+            "expected pre-migration backup at {backup:?}"
+        );
+        drop(store);
+
+        // A database written by a newer schema version must fail fast instead of corrupting data.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 10)
+                .unwrap();
+        }
+        let err = EventStore::open_path(&db_path)
+            .err()
+            .expect("future schema must be rejected");
+        assert!(
+            err.to_string().contains("newer than supported"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn load_events_detects_broken_parent_chain() {
+        let ws = std::env::temp_dir().join(format!("rh_store_broken_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let db_path = ws.join("sessions.db");
+        let store = EventStore::open_path(&db_path).unwrap();
+        let sess = store.create_session(&ws, "Broken", None).unwrap();
+        store
+            .append_event(
+                &sess.id,
+                SurfaceOp::Append,
+                EventPayload::UserMessage {
+                    text: "first".to_owned(),
+                    hidden: false,
+                },
+            )
+            .unwrap();
+        store
+            .append_event(
+                &sess.id,
+                SurfaceOp::Append,
+                EventPayload::UserMessage {
+                    text: "second".to_owned(),
+                    hidden: false,
+                },
+            )
+            .unwrap();
+        // Delete event 1 so event 2's parent_seq points at a missing row.
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "DELETE FROM events WHERE session_id = ?1 AND seq = 1",
+                params![sess.id],
+            )
+            .unwrap();
+        }
+        let err = store
+            .load_events(&sess.id)
+            .expect_err("broken parent chain must error");
+        assert!(
+            err.to_string().contains("broken parent chain"),
+            "unexpected error: {err}"
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
