@@ -3238,15 +3238,42 @@ fn summarize_args(args: &Value) -> String {
 }
 
 /// Convenience helper for headless runs (`rust-harness --headless "..."`).
+///
+/// Intercepts `Ctrl+C` (`SIGINT`) and forwards `UiCommand::Shutdown` into the active turn so
+/// `robigusd`/`llama-server` is stopped cleanly and partial output is flushed before exiting.
 pub async fn run_headless_prompt(
+    workspace: PathBuf,
+    config: AppConfig,
+    prompt: String,
+) -> Result<()> {
+    run_headless_prompt_with_shutdown(workspace, config, prompt, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+async fn run_headless_prompt_with_shutdown<F>(
     workspace: PathBuf,
     mut config: AppConfig,
     prompt: String,
-) -> Result<()> {
+    shutdown_signal: F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     // Headless execution has no interactive approval UI; auto-approve workspace operations.
     config.approval_mode = ApprovalMode::Yolo;
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
-    let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let interrupted_task = Arc::clone(&interrupted);
+    let shutdown_tx = cmd_tx.clone();
+    let shutdown_watcher = tokio::spawn(async move {
+        shutdown_signal.await;
+        interrupted_task.store(true, Ordering::SeqCst);
+        let _ = shutdown_tx.send(UiCommand::Shutdown);
+    });
 
     // stdout carries the answer only (streamed once); reasoning, errors and logs go to stderr.
     let printer = tokio::spawn(async move {
@@ -3280,12 +3307,17 @@ pub async fn run_headless_prompt(
 
     let mut engine = AgentEngine::new(workspace, config, ui_tx)?;
     let turn_res = engine.run_single_turn(&prompt, &mut cmd_rx).await;
+    shutdown_watcher.abort();
     engine.llama.stop().await;
     // Dropping the engine closes the update channel; wait for the printer so the end of the
     // answer is not lost when the process exits.
     drop(engine);
+    drop(cmd_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), printer).await;
     turn_res?;
+    if interrupted.load(Ordering::SeqCst) {
+        anyhow::bail!("headless run interrupted by shutdown signal");
+    }
     Ok(())
 }
 
@@ -4309,5 +4341,49 @@ mod tests {
         assert!(!is_malformed_tool_json_error(&anyhow::anyhow!(
             "connection refused"
         )));
+    }
+
+    #[tokio::test]
+    async fn headless_prompt_handles_shutdown_signal_cleanly() {
+        let ws = temp_workspace("headless_shutdown");
+        let port = spawn_mock_llama_scripted(vec![MockReply::Hang(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".to_owned(),
+        )])
+        .await;
+
+        let (sig_tx, sig_rx) = oneshot::channel::<()>();
+        let mut cfg = test_config(port);
+        cfg.llama.auto_start = false;
+        let ws_run = ws.clone();
+        let task = tokio::spawn(async move {
+            run_headless_prompt_with_shutdown(ws_run, cfg, "hello".to_owned(), async move {
+                let _ = sig_rx.await;
+            })
+            .await
+        });
+
+        // Give the headless turn a moment to open the hanging SSE stream, then signal shutdown.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = sig_tx.send(());
+
+        let outcome = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("headless run must unwind promptly on shutdown")
+            .expect("headless task join");
+        let err = outcome.expect_err("interrupted headless run must report non-zero error");
+        assert!(
+            err.to_string().contains("interrupted"),
+            "unexpected error: {err}"
+        );
+
+        // Persisted session must remain valid with no dangling tool calls.
+        let store = EventStore::open_for_workspace(&ws).unwrap();
+        let sessions = store.list_sessions(&ws).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            store.recover_dangling_tool_calls(&sessions[0].id).unwrap(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
