@@ -83,6 +83,7 @@ async fn main() -> Result<()> {
             }
         }
     }
+    registry.shutdown().await?;
     ensure!(!failed, "integration checks failed");
     Ok(())
 }

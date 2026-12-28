@@ -620,12 +620,9 @@ unsafe fn walk(
         return;
     }
     unsafe {
-        let name = element.CurrentName().unwrap_or_default().to_string();
+        let name = String::from_utf16_lossy(&element.CurrentName().unwrap_or_default());
         let ctype = control_type_name(element.CurrentControlType().unwrap_or_default().0);
-        let autoid = element
-            .CurrentAutomationId()
-            .unwrap_or_default()
-            .to_string();
+        let autoid = String::from_utf16_lossy(&element.CurrentAutomationId().unwrap_or_default());
         let enabled = element.CurrentIsEnabled().unwrap_or_default().as_bool();
         let rect = element.CurrentBoundingRectangle().unwrap_or_default();
         let rid = runtime_id(element);
@@ -742,7 +739,7 @@ unsafe fn uia_click_point_inner(hwnd: isize, id: &str) -> Result<(i32, i32, Stri
             if w <= 0 || h <= 0 {
                 bail!("element '{id}' has an empty bounding rectangle");
             }
-            let name = found.CurrentName().unwrap_or_default().to_string();
+            let name = String::from_utf16_lossy(&found.CurrentName().unwrap_or_default());
             return Ok((rect.left + w / 2, rect.top + h / 2, name));
         }
         bail!(
