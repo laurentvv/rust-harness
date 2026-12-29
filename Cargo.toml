@@ -32,7 +32,7 @@ rfd = "0.18.0"
 arboard = "3.7.0"
 
 # Async & HTTP
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 futures-util = "0.3.34"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "charset", "http2"] }
@@ -40,7 +40,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "s
 # Storage & System
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Input_KeyboardAndMouse"] }
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Tools & Text
@@ -50,10 +50,10 @@ grep-regex = "0.1.15"
 globset = "0.4.22"
 similar = "3.3.0"
 strsim = "0.11.1"
-flate2 = "1.1.11"
+flate2 = "1.2.0"
 dunce = "1.0.5"
 regex = "1.13.2"
-rmcp = { version = "=3.16.0", default-features = false, features = ["transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-native-tls"] }
+rmcp = { version = "=3.17.0", default-features = false, features = ["transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-native-tls"] }
 headless_chrome = "=1.0.22"
 
 # CLI, Config, Serde & Utils
@@ -63,7 +63,7 @@ serde_json = "1.0.157"
 toml = "1.2.3"
 directories = "6.0.0"
 sha2 = "0.11.3"
-uuid = { version = "1.29.3", features = ["v4", "serde"] }
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
 chrono = { version = "0.4.46", features = ["serde"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

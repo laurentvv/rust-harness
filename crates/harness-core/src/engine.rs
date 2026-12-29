@@ -2633,6 +2633,10 @@ impl AgentEngine {
             }
         }
 
+        if let Err(error) = worker.shutdown().await {
+            tracing::warn!(%error, "Worker tool shutdown failed");
+        }
+
         let _ = self.ui_tx.send(AgentUpdate::SubagentProgress(None));
         self.subagent_depth = prev_depth;
         self.subagent_read_only = prev_ro;

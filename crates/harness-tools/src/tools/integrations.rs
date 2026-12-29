@@ -258,6 +258,18 @@ impl Tool for Integration {
     fn requires_approval(&self, _: &Value, mode: ApprovalMode) -> bool {
         !matches!(mode, ApprovalMode::Yolo)
     }
+    fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if let Some(mut client) = self.session.lock().await.take() {
+                client
+                    .close_with_timeout(Duration::from_secs(8))
+                    .await?
+                    .with_context(|| format!("{} shutdown timed out", self.name()))?;
+            }
+            Ok(())
+        })
+    }
+
     fn execute<'a>(
         &'a self,
         args: Value,

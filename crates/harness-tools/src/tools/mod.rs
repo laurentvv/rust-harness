@@ -116,6 +116,11 @@ pub trait Tool: Send + Sync {
         }
     }
 
+    /// Finish outstanding transport cleanup before the worker runtime can exit.
+    fn shutdown(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn execute<'a>(
         &'a self,
         args: Value,
@@ -147,6 +152,15 @@ impl ToolRegistry {
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
         self.tools.get(name)
+    }
+
+    /// Attempt every shutdown even if an earlier transport failed.
+    pub async fn shutdown(&self) -> Result<()> {
+        let mut result = Ok(());
+        for name in &self.order {
+            result = result.and(self.tools[name].shutdown().await);
+        }
+        result
     }
 
     /// Returns OpenAI/llama.cpp tool definitions in deterministic registration order (KV-cache safe!).

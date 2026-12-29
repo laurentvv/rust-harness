@@ -49,6 +49,19 @@ async fn main() -> Result<()> {
             "probe should stay in background"
         );
         let id = &target["id"];
+        let native_tree = registry
+            .get("control_app")
+            .unwrap()
+            .execute(
+                json!({"action":"tree","window_title":target["title"]}),
+                &ctx,
+            )
+            .await?;
+        ensure!(
+            native_tree.ok && native_tree.content.contains("Verify probe"),
+            "native UI Automation did not return the checkbox name"
+        );
+        println!("Worker read the native UI Automation checkbox name");
         let capture = registry
             .get("take_screenshot")
             .unwrap()
@@ -113,5 +126,6 @@ async fn main() -> Result<()> {
         child.kill()?;
     }
     child.wait()?;
+    registry.shutdown().await?;
     result
 }
